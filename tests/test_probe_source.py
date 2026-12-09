@@ -407,3 +407,70 @@ def test_gacc_clean_walk_with_new_release_still_logs_new_data(
     row = _last_row(test_db_url, "gacc")
     assert row["result"] == "new_data"
     assert "fetched 1 new releases" in (row["notes"] or "")
+
+
+# ---------------------------------------------------------------------------
+# cn_release_due (2026-12-09): the calendar stands in for the Chinese index we
+# can't read, so drop day produces an actionable signal even while blind.
+# ---------------------------------------------------------------------------
+
+def _last_signal(test_db_url: str) -> str | None:
+    with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT signal FROM routine_check_log WHERE source='gacc' "
+                    "ORDER BY checked_at DESC, id DESC LIMIT 1")
+        return cur.fetchone()[0]
+
+
+def _blind(monkeypatch):
+    monkeypatch.setattr(
+        gacc_cn, "probe_cn_express",
+        lambda *a, **k: gacc_cn.CnDiscoveryOutcome(
+            status="challenged", error="412 Precondition Failed"))
+
+
+def test_gacc_blind_on_drop_day_signals_release_due(
+    clean_db, test_db_url, monkeypatch,
+):
+    # November 2026 is scheduled for 8 Dec 2026 (公告2025年第240号).
+    _seed_release(test_db_url, "gacc", date(2026, 10, 1))
+    _blind(monkeypatch)
+    monkeypatch.setattr(scrape, "run_scrape", lambda *a, **k: None)
+    scrape.probe_source("gacc", today=date(2026, 12, 8))
+    assert _last_row(test_db_url, "gacc")["expectation"] == "due"
+    assert _last_signal(test_db_url) == routine_log.SIGNAL_CN_RELEASE_DUE
+
+
+def test_gacc_blind_before_the_scheduled_date_stays_quietly_challenged(
+    clean_db, test_db_url, monkeypatch,
+):
+    _seed_release(test_db_url, "gacc", date(2026, 10, 1))
+    _blind(monkeypatch)
+    monkeypatch.setattr(scrape, "run_scrape", lambda *a, **k: None)
+    scrape.probe_source("gacc", today=date(2026, 12, 7))
+    assert _last_signal(test_db_url) == routine_log.SIGNAL_CN_CHALLENGED
+
+
+def test_gacc_blind_but_english_landed_is_not_release_due(
+    clean_db, test_db_url, monkeypatch,
+):
+    _seed_release(test_db_url, "gacc", date(2026, 10, 1))
+    _blind(monkeypatch)
+    monkeypatch.setattr(
+        scrape, "run_scrape",
+        lambda *a, **k: _seed_release(test_db_url, "gacc", date(2026, 11, 1)))
+    scrape.probe_source("gacc", today=date(2026, 12, 8))
+    assert _last_row(test_db_url, "gacc")["result"] == "new_data"
+    assert _last_signal(test_db_url) == routine_log.SIGNAL_CN_CHALLENGED
+
+
+def test_gacc_visible_and_nothing_new_on_drop_day_is_not_release_due(
+    clean_db, test_db_url, monkeypatch,
+):
+    # When we CAN read the index and it has nothing yet, the index is the
+    # better witness than the calendar: no alert until it shows the release.
+    _seed_release(test_db_url, "gacc", date(2026, 10, 1))
+    monkeypatch.setattr(gacc_cn, "probe_cn_express",
+                        lambda *a, **k: gacc_cn.CnDiscoveryOutcome(status="no_new"))
+    monkeypatch.setattr(scrape, "run_scrape", lambda *a, **k: None)
+    scrape.probe_source("gacc", today=date(2026, 12, 8))
+    assert _last_signal(test_db_url) is None
