@@ -137,8 +137,19 @@ _REAUTH_HINT = (
 )
 
 
-def get_credentials(*, interactive: bool = True) -> Credentials:
+def get_credentials(
+    *,
+    interactive: bool = True,
+    scopes: list[str] | None = None,
+    token_path: Path | None = None,
+    reauth_hint: str | None = None,
+) -> Credentials:
     """Load (and silently refresh) the persisted OAuth credentials.
+
+    `scopes` / `token_path` default to the Drive upload's (`drive.file`,
+    google-token.json). Other callers (notify_email's `gmail.send`) pass
+    their own so each capability keeps its own token file and the Drive
+    token never silently gains a scope. The client secret is shared.
 
     `interactive` (default True): if there is no usable token, open a
     browser for consent (the manual / first-run path). Set `interactive=
@@ -146,9 +157,12 @@ def get_credentials(*, interactive: bool = True) -> Credentials:
     browser — which would hang with no one to click it — raise
     `TokenUnusableError` so the caller can fail loud and notify.
     """
+    scopes = scopes or SCOPES
+    token_path = token_path or TOKEN
+    hint = reauth_hint or _REAUTH_HINT
     creds: Credentials | None = None
-    if TOKEN.exists():
-        creds = Credentials.from_authorized_user_file(str(TOKEN), SCOPES)
+    if token_path.exists():
+        creds = Credentials.from_authorized_user_file(str(token_path), scopes)
     if creds and creds.valid:
         return creds
 
@@ -161,7 +175,7 @@ def get_credentials(*, interactive: bool = True) -> Credentials:
             if not interactive:
                 raise TokenUnusableError(
                     f"Google OAuth token could not be refreshed ({exc}). "
-                    + _REAUTH_HINT
+                    + hint
                 ) from exc
             creds = None  # fall through to the interactive flow
 
@@ -169,7 +183,7 @@ def get_credentials(*, interactive: bool = True) -> Credentials:
         if not interactive:
             raise TokenUnusableError(
                 "No usable Google OAuth token (missing or unrefreshable). "
-                + _REAUTH_HINT
+                + hint
             )
         if not CLIENT_SECRET.exists():
             raise FileNotFoundError(
@@ -178,12 +192,12 @@ def get_credentials(*, interactive: bool = True) -> Credentials:
                 "save it there."
             )
         flow = InstalledAppFlow.from_client_secrets_file(
-            str(CLIENT_SECRET), SCOPES,
+            str(CLIENT_SECRET), scopes,
         )
         creds = flow.run_local_server(port=0)
 
-    TOKEN.write_text(creds.to_json())
-    os.chmod(TOKEN, 0o600)
+    token_path.write_text(creds.to_json())
+    os.chmod(token_path, 0o600)
     return creds
 
 

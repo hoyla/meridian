@@ -1451,6 +1451,24 @@ def main() -> None:
         ),
     )
     p.add_argument(
+        "--notify-email", action="store_true",
+        help=(
+            "Email the reporters' Google Group (MERIDIAN_EMAIL_TO) when a new "
+            "GACC reference month has been ingested: GACC source links and "
+            "snapshot hashes, no figures, no portal link. One email per month, "
+            "recorded in notification_sends (re-runs are no-ops; failures "
+            "retry). Unset recipient or no Gmail token → logged no-op. "
+            "Combine with --dry-run to preview without sending."
+        ),
+    )
+    p.add_argument(
+        "--notify-email-authorise", action="store_true",
+        help=(
+            "One-off: open a browser to authorise the gmail.send token used by "
+            "--notify-email (saved to ~/.config/meridian/gmail-token.json)."
+        ),
+    )
+    p.add_argument(
         "--llm-rejections", action="store_true",
         help=(
             "Print recent rows from llm_rejection_log — LLM-framing "
@@ -1525,6 +1543,21 @@ def main() -> None:
         if result.message and (args.dry_run or not result.posted):
             print("---")
             print(result.message)
+        return
+
+    if args.notify_email_authorise:
+        import notify_email
+        notify_email.authorise()
+        return
+
+    if args.notify_email:
+        import notify_email
+        result = notify_email.notify_gacc_email(dry_run=args.dry_run)
+        print(result.summary())
+        if result.body and args.dry_run:
+            print("---")
+            print(f"Subject: {result.subject}")
+            print(result.body)
         return
 
     if args.llm_rejections:
