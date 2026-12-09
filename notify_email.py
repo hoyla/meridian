@@ -317,6 +317,38 @@ def _record(cur, *, recipient, key, result, subject, body, release_ids,
     )
 
 
+def _has_error(cur, recipient: str, key: str) -> bool:
+    cur.execute(
+        """
+        SELECT 1 FROM notification_sends
+        WHERE channel = %s AND recipient = %s AND event_key = %s
+          AND result = 'error'
+        LIMIT 1
+        """,
+        (CHANNEL, recipient, key),
+    )
+    return cur.fetchone() is not None
+
+
+def _alert_chat_on_failure(period: date, error: str | None) -> None:
+    """Tell the operator Space, once per month, that the reporter email is
+    failing. Without this a failure is only in notification_sends and the
+    logs, and the commonest one (an expired or revoked OAuth token) needs a
+    human. Once per event_key, not per attempt: the drop-day poller retries
+    every few minutes. Best-effort."""
+    try:
+        import notify
+        notify.post_to_chat(
+            f"*Meridian — reporter email failed* for GACC {period:%Y-%m}: "
+            f"{error or 'unknown error'}\n"
+            "_It retries on every run. If the Gmail token has expired or been "
+            "revoked, re-authorise with `python scrape.py "
+            "--notify-email-authorise`. History: the notification_sends table._"
+        )
+    except Exception:
+        log.exception("notify-email: failed to post failure alert to Chat")
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -373,8 +405,11 @@ def notify_gacc_email(
         message_id, result = None, "error"
         error = f"{type(exc).__name__}: {exc}"
 
+    first_failure = False
     try:
         with db.transaction() as conn, conn.cursor() as cur:
+            if result == "error":
+                first_failure = not _has_error(cur, recipient, key)
             _record(cur, recipient=recipient, key=key, result=result,
                     subject=subject, body=body, release_ids=release_ids,
                     provider_message_id=message_id, error=error)
@@ -382,6 +417,9 @@ def notify_gacc_email(
         # The mail went (or didn't) but the audit row failed. Log loudly:
         # if it was sent, the next run may send again.
         log.exception("notify-email: failed to write notification_sends row")
+
+    if first_failure:
+        _alert_chat_on_failure(period, error)
 
     if result == "sent":
         return EmailResult(sent=True, reason=f"emailed {period:%Y-%m}",
