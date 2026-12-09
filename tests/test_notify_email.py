@@ -70,29 +70,62 @@ def _rows(test_db_url):
 
 # --- pure builder ------------------------------------------------------------
 
-def test_build_email_cites_sources_and_reports_no_analysis():
-    r = notify_email.ReleaseRow(
+def _rel(**kw):
+    base = dict(
         id=7, section_number=4, currency="CNY", release_kind="preliminary",
         title="T", source_url="https://gacc/p", excel_url="https://gacc/x.xls",
         publication_date=date(2026, 12, 8), first_seen_at=SEEN,
         snapshots=(notify_email.SnapshotRef("https://gacc/p", "f" * 64, SEEN),),
     )
-    subject, body = notify_email.build_email(date(2026, 11, 1), [r], None)
+    base.update(kw)
+    return notify_email.ReleaseRow(**base)
+
+
+def test_build_email_one_line_per_release_with_links():
+    subject, body = notify_email.build_email(
+        date(2026, 11, 1), [_rel(), _rel(id=8, currency="USD",
+                                         source_url="https://gacc/q",
+                                         excel_url=None)], None)
     assert subject == "Meridian: GACC figures for November 2026 are in"
-    assert "https://gacc/p" in body and "https://gacc/x.xls" in body
-    assert "SHA-256 " + "f" * 64 in body
-    assert "Meridian release id: 7" in body
+    assert ("* Section 4, CNY, preliminary, published 08 Dec 2026: "
+            "https://gacc/p (spreadsheet: https://gacc/x.xls)") in body
+    assert "* Section 4, USD, preliminary, published 08 Dec 2026: https://gacc/q\n" in body
+    # Provenance detail lives in notification_sends, not the inbox.
+    assert "f" * 64 not in body and "release id" not in body
     assert "have not yet run" in body
-    assert "portal" in body and "http" not in body.split("portal")[1][:80]
+    assert "Meridian keeps a dated copy" in body
+    assert "run.app" not in body  # no portal link
 
 
-def test_analysis_line_reports_zero_findings_explicitly():
+def test_build_email_no_snapshot_claim_without_snapshots():
+    _, body = notify_email.build_email(
+        date(2026, 11, 1), [_rel(snapshots=())], None)
+    assert "dated copy" not in body
+
+
+def test_analysis_line_counts_only_new_findings():
     run = notify_email.AnalysisRun(
         invoked_at=SEEN, reason="new period",
-        counts={"gacc_aggregate_yoy_export": {"emitted": 0},
-                "fx_refresh": {"emitted": 99}},  # non-gacc key ignored
+        counts={
+            "gacc_aggregate_yoy_export": {"emitted": 8000,
+                                          "confirmed_existing": 7900,
+                                          "inserted_new": 100},
+            "gacc_commodity_yoy_import": {"emitted": 956, "inserted_new": 25},
+            "fx_refresh": {"inserted_new": 99},  # non-gacc key ignored
+        },
     )
-    assert "emitted no findings" in notify_email._analysis_line(run)
+    line = notify_email._analysis_line(run)
+    assert "125 new findings" in line
+    assert "8000" not in line and "7900" not in line
+
+
+def test_analysis_line_reports_nothing_new_explicitly():
+    run = notify_email.AnalysisRun(
+        invoked_at=SEEN, reason="new period",
+        counts={"gacc_aggregate_yoy_export": {"emitted": 500,
+                                              "inserted_new": 0}},
+    )
+    assert "flagged nothing new" in notify_email._analysis_line(run)
 
 
 # --- trigger / idempotency (live test DB) ------------------------------------
