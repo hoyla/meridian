@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import json
 import logging
 import os
 import re
@@ -1008,6 +1009,137 @@ def format_harvest_plan(articles: list[CnExpressArticle]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Drop-day harvest from the bookmarklet (2026-12-09, option A of
+# dev_notes/2026-12-09-gacc-chinese-access-options-review.md).
+#
+# scripts/gacc_cn_harvest_bookmarklet.js runs in the person's own Chrome on
+# the 统计快讯 index, reads the attachment id off every table-looking
+# article's rendered WPS viewer, and emits a JSON payload. It deliberately
+# does not classify: everything below applies the SAME title classifier and
+# DB dedup as the unattended walk (`_classify_cn_title`, `_cn_release_missing`)
+# so the browser side can't drift from Python on what counts as ingestable.
+# One extra guard the manual bridge lacks: the parsed xls must be the table
+# its article title says it is, so a mis-paired id can't record the wrong
+# article as provenance.
+# ---------------------------------------------------------------------------
+
+HARVEST_PAYLOAD_KIND = "meridian-gacc-cn-harvest"
+BOOKMARKLET_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "scripts", "gacc_cn_harvest_bookmarklet.js")
+
+
+@dataclasses.dataclass
+class HarvestItemResult:
+    url: str
+    title: str
+    attachment_id: str | None
+    status: str          # ingested | dry_run | already_held | skipped | failed
+    detail: str = ""
+    release_id: int | None = None
+
+
+def bookmarklet_url(path: str = BOOKMARKLET_PATH) -> str:
+    """The `javascript:` URL for the harvest bookmark: the script file,
+    URL-encoded verbatim (it uses block comments only, so newlines survive)."""
+    from urllib.parse import quote
+    with open(path, encoding="utf-8") as f:
+        source = f.read()
+    return "javascript:" + quote(source, safe="")
+
+
+def ingest_harvest(payload: dict, *, dry_run: bool = False,
+                   fetch=None) -> list[HarvestItemResult]:
+    """Ingest the tables in a bookmarklet harvest payload.
+
+    Per article: classify the title (skip non-ingested tables and the
+    combined Jan–Feb layout), skip tables the DB already holds, build the
+    WAF-free attachDir URL from the id, fetch once, check the parsed xls is
+    the table the title names, then hand the same bytes to the unchanged
+    ingest contract (snapshot → parse → floor → release + observations).
+    One bad article never stops the rest."""
+    if not isinstance(payload, dict) or payload.get("kind") != HARVEST_PAYLOAD_KIND:
+        raise ValueError("not a Meridian GACC harvest payload "
+                         f"(expected kind={HARVEST_PAYLOAD_KIND!r})")
+    fetch = fetch or api_client.fetch
+    results: list[HarvestItemResult] = []
+    for raw in payload.get("articles") or []:
+        url = str(raw.get("url") or "")
+        title = str(raw.get("title") or "")
+        attachment_id = raw.get("attachment_id") or None
+        res = HarvestItemResult(url=url, title=title,
+                                attachment_id=attachment_id, status="skipped")
+        results.append(res)
+        if not _CN_ARTICLE_HREF_RE.search(url.split("?")[0]):
+            res.detail = "not a GACC article URL"
+            continue
+        classified = _classify_cn_title(title)
+        if classified is None:
+            res.detail = "not a table Meridian ingests"
+            continue
+        section, currency, period, is_jan_feb = classified
+        if is_jan_feb:
+            res.detail = ("combined Jan–Feb layout: no parser fixture, the "
+                          "English release covers it")
+            continue
+        article = CnExpressArticle(
+            url=url, title=title, section=section, currency=currency,
+            period=period, is_jan_feb_combined=False, published=None)
+        if not _cn_release_missing(article):
+            res.status, res.detail = "already_held", "already in the DB"
+            continue
+        if not attachment_id:
+            res.status = "failed"
+            res.detail = raw.get("error") or "no attachment id harvested"
+            continue
+        try:
+            xls_url = attachment_url_from_id(str(attachment_id))
+            response = fetch(xls_url)
+            parsed = parse_cn_express_xls(response.content, xls_url=xls_url,
+                                          article_url=url).metadata
+            if (parsed.section_number != section or parsed.period != period
+                    or (currency and parsed.currency != currency)):
+                res.status = "failed"
+                res.detail = (
+                    f"id/article mismatch: title says s{section} "
+                    f"{currency or '?'} {period:%Y-%m}, xls is "
+                    f"s{parsed.section_number} {parsed.currency} "
+                    f"{parsed.period:%Y-%m}")
+                continue
+            release_id = ingest_cn_xls_bytes(
+                response.content, xls_url=xls_url, article_url=url,
+                sha256=response.sha256, content_type=response.content_type,
+                dry_run=dry_run)
+        except Exception as e:
+            log.exception("harvest ingest failed for %s", url)
+            res.status, res.detail = "failed", str(e)
+            continue
+        if dry_run:
+            res.status, res.detail = "dry_run", "parsed, not persisted"
+        elif release_id is None:
+            res.status = "failed"
+            res.detail = "ingest refused it (see log: plausibility floor?)"
+        else:
+            res.status, res.release_id = "ingested", release_id
+            res.detail = f"release id {release_id}"
+    return results
+
+
+def format_harvest_results(results: list[HarvestItemResult]) -> str:
+    if not results:
+        return "harvest-ingest: the payload lists no articles."
+    lines = []
+    for r in results:
+        lines.append(f"  {r.status:<12} {r.title or r.url}"
+                     + (f" — {r.detail}" if r.detail else ""))
+    counts: dict[str, int] = {}
+    for r in results:
+        counts[r.status] = counts.get(r.status, 0) + 1
+    lines.append("harvest-ingest: " + ", ".join(
+        f"{n} {k}" for k, n in sorted(counts.items())))
+    return "\n".join(lines)
+
+
 def probe_cn_express(dry_run: bool = False,
                      index_url: str = CN_EXPRESS_INDEX_URL) -> CnDiscoveryOutcome:
     """Walk the CN Express index once: fetch, classify titles, and for each
@@ -1204,7 +1336,27 @@ def main() -> None:
                     help="Path to the saved index HTML ('-' reads stdin).")
     hp.add_argument("--base-url", default=CN_EXPRESS_INDEX_URL,
                     help="Base URL for resolving relative article links.")
+    hi = sub.add_parser(
+        "harvest-ingest",
+        help="Ingest the JSON payload copied from the drop-day harvest "
+             "bookmarklet (scripts/gacc_cn_harvest_bookmarklet.js).")
+    hi.add_argument("payload", metavar="PATH",
+                    help="Path to the payload JSON ('-' reads stdin, e.g. "
+                         "`pbpaste | gacc_cn.py harvest-ingest -`).")
+    hi.add_argument("--dry-run", action="store_true")
+    sub.add_parser(
+        "bookmarklet",
+        help="Print the javascript: URL for the drop-day harvest bookmark.")
     args = p.parse_args()
+    if args.cmd == "bookmarklet":
+        print(bookmarklet_url())
+        sys.exit(0)
+    if args.cmd == "harvest-ingest":
+        raw = (sys.stdin.read() if args.payload == "-"
+               else open(args.payload, encoding="utf-8").read())
+        results = ingest_harvest(json.loads(raw), dry_run=args.dry_run)
+        print(format_harvest_results(results))
+        sys.exit(1 if any(r.status == "failed" for r in results) else 0)
     if args.cmd == "discover":
         outcome = probe_cn_express(dry_run=args.dry_run,
                                    index_url=args.index_url)

@@ -927,9 +927,21 @@ def probe_source(source: str, today: date | None = None) -> str:
         # notifier never pattern-matches the prose in `notes`.
         # published-awaiting-bytes outranks challenged: we KNOW the release is
         # out and can act, versus we can't see whether it is.
+        #
+        # Between the two sits cn_release_due: blind to the Chinese index,
+        # but GACC's own schedule says the month is due and we still don't
+        # hold it. The calendar stands in for the index we can't read — the
+        # drop-day prompt that was missing on 2026-12-08 (the challenged
+        # signal alone never escalates, because escalation needs the index).
         signal = None
+        still_missing = (
+            candidate is not None
+            and (_latest_release_period("gacc") or date.min) < candidate)
         if cn.pending:
             signal = routine_log.SIGNAL_CN_PUBLISHED_AWAITING_BYTES
+        elif (cn.status in ("challenged", "unavailable")
+              and expectation == release_calendar.DUE and still_missing):
+            signal = routine_log.SIGNAL_CN_RELEASE_DUE
         elif cn.status == "challenged":
             signal = routine_log.SIGNAL_CN_CHALLENGED
         duration_ms = int((time.monotonic() - started) * 1000)

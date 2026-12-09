@@ -321,7 +321,7 @@ def _newly_blocked(mark: datetime) -> list[BlockedRow]:
             if not rows:
                 continue
             signal, candidate, notes, checked_at = rows[0]
-            if not signal:
+            if not signal or signal in routine_log.QUIET_SIGNALS:
                 continue
             if checked_at <= mark:
                 continue
@@ -397,6 +397,19 @@ def _source_label(source: str) -> str:
     )
 
 
+# The drop-day remediation, shared by the "published" and "due" alerts.
+_HARVEST_HOWTO = (
+    "  _To pull it now (~2 min): open "
+    "http://tjs.customs.gov.cn/tjs/sjgb/tjkx/index.html in your own Chrome "
+    "(a real browser: automated ones fail the site's challenge), click the "
+    "Meridian harvest bookmark, press Copy, then run "
+    "`pbpaste | .venv/bin/python gacc_cn.py harvest-ingest -` in the "
+    "meridian folder. If the release isn't up yet the bookmark says so; try "
+    "again later. Setup and the manual fallback (`gacc_cn.py bridge`): "
+    "dev_notes/2026-12-09-gacc-cn-drop-day-harvest.md_"
+)
+
+
 def build_message(
     new_rows: list[NewDataRow],
     overdue_rows: list[OverdueRow],
@@ -417,8 +430,8 @@ def build_message(
         # First in the message on purpose: this is the only block that asks
         # the reader to DO something now, and the window it covers is short —
         # the value of acting decays as the English release approaches.
-        lines.append("*Meridian — action needed: data is published but we "
-                     "can't fetch it*")
+        lines.append("*Meridian — action needed: Chinese customs figures "
+                     "to fetch by hand*")
         for row in blocked_rows:
             label = _source_label(row.source)
             period = (
@@ -430,25 +443,27 @@ def build_message(
                     "the month, but no article carries a direct spreadsheet "
                     "link, so the figures can't be downloaded automatically."
                 )
+                lines.append(_HARVEST_HOWTO)
+            elif row.signal == routine_log.SIGNAL_CN_RELEASE_DUE:
+                due = (release_calendar.expected_publish_date(
+                    row.source, row.candidate_period)
+                    if row.candidate_period else None)
+                when = f" ({due:%-d %b %Y})" if due else ""
                 lines.append(
-                    "  _To pull it now (~5 min): a Claude session with "
-                    "claude-in-chrome renders the index, reads the ids off the "
-                    "WPS viewers and bridges them — see "
-                    "dev_notes/2026-08-19-gacc-cn-harvest-assist.md. Manual "
-                    "fallback: open each article at tjs.customs.gov.cn in a "
-                    "real browser (headless fails the challenge), read the "
-                    "19-digit attachment id off the viewer, then run_ "
-                    "`gacc_cn.py bridge --attachment-id <id> …`"
+                    f"• {label}{period} — GACC's official schedule puts this "
+                    f"month's preliminary release on or before today{when}. "
+                    "The Chinese site usually posts around 09:30–10:30 "
+                    "Beijing time (01:30–02:30 UK), many hours before the "
+                    "English pages, but we can't read it automatically."
                 )
+                lines.append(_HARVEST_HOWTO)
             elif row.signal == routine_log.SIGNAL_CN_CHALLENGED:
+                # QUIET_SIGNALS filters this out of _newly_blocked; kept so a
+                # direct build_message caller still renders it sensibly.
                 lines.append(
                     f"• {label}{period} — China's customs index is behind its "
                     "anti-bot challenge, so we can't see whether the month is "
                     "out. The English site is all we have this run."
-                )
-                lines.append(
-                    "  _Worth a manual look at tjs.customs.gov.cn around the "
-                    "scheduled date; if the release is up, bridge it as above._"
                 )
             else:  # unknown signal — say so rather than swallow it
                 lines.append(f"• {label}{period} — {row.notes or row.signal}")
