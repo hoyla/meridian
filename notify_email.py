@@ -9,13 +9,14 @@ reporter-facing, so it says less and cites more:
     The second-currency release for the same month (CNY then USD) does not
     re-send.
   * Content: deterministic facts only. Which GACC releases arrived, GACC's own
-    publication date, when Meridian first saw each one, links to GACC's pages
-    and spreadsheets, and the SHA-256 of the stored snapshot of each, so a
-    reporter can cite exactly the bytes the figures came from. No LLM text, no
+    publication date and links to GACC's pages and spreadsheets, one line
+    per release. The release ids and the SHA-256
+    of each stored snapshot are recorded in `notification_sends` (via
+    `release_ids`) rather than in the inbox. No LLM text, no
     figures, and no portal link: the portal is published only after review,
     and it serves only its latest snapshot, so a link would not be a stable
     citation. An analysis line is always present, including when the GACC
-    analysers emitted nothing, so a quiet month is reported as quiet.
+    analysers flagged nothing new, so a quiet month is reported as quiet.
   * Idempotency + audit: every attempt is a new `notification_sends` row with
     the exact subject/body and the `releases` ids it describes. A partial
     unique index allows one 'sent' row per (channel, recipient, event_key), so
@@ -212,69 +213,59 @@ def _fmt_utc(ts: datetime) -> str:
 
 
 def _analysis_line(run: AnalysisRun | None) -> str:
+    """One line on what the GACC analysers added in THIS run. Deliberately
+    reports only `inserted_new`: `emitted` / `confirmed_existing` count every
+    period the analysers cover, and a reporter reads any number in a
+    new-month email as being about that month."""
     if run is None:
-        return ("Meridian's GACC analysers have not yet run on this month. "
+        return ("Meridian's analysers have not yet run on these figures. "
                 "Nothing has been flagged yet; that is not the same as "
                 "nothing being there.")
-    totals = {"emitted": 0, "inserted_new": 0, "confirmed_existing": 0,
-              "superseded": 0}
+    new = 0
     for key, c in run.counts.items():
         if not key.startswith("gacc_") or not isinstance(c, dict):
             continue
-        for k in totals:
-            v = c.get(k)
-            if isinstance(v, (int, float)):
-                totals[k] += int(v)
-    if totals["emitted"] == 0:
-        return (f"Meridian's GACC analysers ran at {_fmt_utc(run.invoked_at)} "
-                "and emitted no findings.")
-    return (
-        f"Meridian's GACC analysers ran at {_fmt_utc(run.invoked_at)} and "
-        f"emitted {totals['emitted']} findings across all periods they "
-        f"cover: {totals['inserted_new']} new, "
-        f"{totals['confirmed_existing']} unchanged, "
-        f"{totals['superseded']} revised. These are leads to check, not "
-        "conclusions; they appear on the portal once it has been reviewed "
-        "and published."
-    )
+        v = c.get("inserted_new")
+        if isinstance(v, (int, float)):
+            new += int(v)
+    if new == 0:
+        return "Meridian's analysers ran on these figures and flagged nothing new."
+    noun = "finding" if new == 1 else "findings"
+    return (f"Meridian's analysers flagged {new} new {noun} in these figures. "
+            "They are leads to check, not conclusions, and appear on the "
+            "portal once it has been reviewed and published.")
+
+
+def _release_line(r: ReleaseRow) -> str:
+    when = (f", published {r.publication_date:%d %b %Y}"
+            if r.publication_date else "")
+    line = f"* {_release_label(r)}{when}: {r.source_url}"
+    if r.excel_url:
+        line += f" (spreadsheet: {r.excel_url})"
+    return line
 
 
 def build_email(
     period: date, releases: list[ReleaseRow], analysis: AnalysisRun | None,
 ) -> tuple[str, str]:
-    """Return (subject, plain-text body). Pure: no DB, no network."""
+    """Return (subject, plain-text body). Pure: no DB, no network.
+
+    Kept short for a reporter's inbox: one line per release with GACC's own
+    links. The full provenance (release ids, stored-snapshot SHA-256s, the
+    exact body sent) is in `notification_sends`, not repeated here."""
     subject = f"Meridian: GACC figures for {period:%B %Y} are in"
     lines = [
-        f"{_SOURCE_NAME} has published trade figures for {period:%B %Y}, "
-        "and Meridian has ingested them.",
+        f"{_SOURCE_NAME} has published trade figures for {period:%B %Y}.",
         "",
-        "Releases received for this month:",
-    ]
-    for r in releases:
-        lines.append("")
-        lines.append(f"* {_release_label(r)}")
-        if r.title:
-            lines.append(f"  Title: {r.title}")
-        if r.publication_date:
-            lines.append(f"  Published by GACC: {r.publication_date:%Y-%m-%d}")
-        lines.append(f"  First seen by Meridian: {_fmt_utc(r.first_seen_at)}")
-        lines.append(f"  Source page: {r.source_url}")
-        if r.excel_url:
-            lines.append(f"  Spreadsheet: {r.excel_url}")
-        for s in r.snapshots:
-            lines.append(
-                f"  Stored copy of {s.url}: SHA-256 {s.sha256} "
-                f"(fetched {_fmt_utc(s.fetched_at)})"
-            )
-        lines.append(f"  Meridian release id: {r.id}")
-    lines += [
+        *(_release_line(r) for r in releases),
         "",
         _analysis_line(analysis),
         "",
-        "This email cites GACC's own pages only. The GACC-only page on the "
-        "Meridian portal is rebuilt from these figures but goes live only "
-        "after review.",
-        "",
+        *(["The links above are GACC's own pages. Meridian keeps a dated "
+           "copy of each, with its hash, so the figures can be traced to "
+           "exactly what GACC published.", ""]
+          if releases and all(r.snapshots for r in releases) else
+          ["The links above are GACC's own pages.", ""]),
         "--",
         "Sent automatically by Meridian when a new GACC month is ingested. "
         "To stop receiving these, leave the Google Group this was sent to.",

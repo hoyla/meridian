@@ -161,3 +161,17 @@ describes. Without that, a link from an email is not a stable citation.
 - Gmail token lives at `~/.config/meridian/gmail-token.json`, separate from the
   Drive token; `drive_export.get_credentials` gained `scopes` / `token_path`
   parameters to support that.
+
+### Trim after the first dry run on real data (2026-12-09)
+
+The first dry run against the live DB (November 2026, six releases) showed two
+problems, both fixed in a follow-up PR:
+
+- The analysis line summed `emitted` / `confirmed_existing` across every
+  period the GACC analysers cover (8,956 / 8,831), which a reporter would read
+  as this month's count. It now reports only `inserted_new` from the run
+  (125 for November), or "flagged nothing new".
+- Seven lines per release (title, hash, release id, first-seen time…) was a
+  provenance record, not an email. Each release is now one line with GACC's
+  links. Release ids are stored in `notification_sends.release_ids`, and the
+  snapshot hashes are reachable from them via `source_snapshots`.
