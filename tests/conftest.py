@@ -24,7 +24,8 @@ def _truncate_all(conn) -> None:
             "TRUNCATE TABLE findings_emit_log, llm_rejection_log, "
             "periodic_run_log, findings, observations, source_snapshots, "
             "eurostat_raw_rows, eurostat_world_aggregates, hmrc_raw_rows, "
-            "brief_runs, scrape_runs, routine_check_log, releases "
+            "brief_runs, scrape_runs, routine_check_log, releases, "
+            "notification_sends "
             "RESTART IDENTITY CASCADE"
         )
 

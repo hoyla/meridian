@@ -1058,3 +1058,24 @@ CREATE INDEX idx_findings_emit_log_logged_at
 CREATE INDEX idx_findings_emit_log_subkind
     ON findings_emit_log (subkind, logged_at DESC);
 
+-- Outbound reporter notifications (email). Append-only; see
+-- migrations/2026-12-09-notification-sends.sql for the contract.
+CREATE TABLE notification_sends (
+    id                  BIGSERIAL PRIMARY KEY,
+    channel             TEXT        NOT NULL CHECK (channel IN ('email')),
+    recipient           TEXT        NOT NULL,
+    event_key           TEXT        NOT NULL,
+    attempted_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    result              TEXT        NOT NULL CHECK (result IN ('sent', 'error')),
+    subject             TEXT        NOT NULL,
+    body_text           TEXT        NOT NULL,
+    body_sha256         TEXT        NOT NULL,
+    release_ids         BIGINT[]    NOT NULL,
+    provider_message_id TEXT,
+    error               TEXT
+);
+CREATE UNIQUE INDEX uq_notification_sends_sent
+    ON notification_sends (channel, recipient, event_key)
+    WHERE result = 'sent';
+CREATE INDEX idx_notification_sends_attempted_at
+    ON notification_sends (attempted_at DESC);
