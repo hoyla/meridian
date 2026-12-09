@@ -169,17 +169,24 @@ def test_new_month_sends_again(db):
     assert "November 2026" in sender.calls[1][1]
 
 
-def test_failure_is_recorded_and_retried(db):
+def test_failure_is_recorded_and_retried(db, monkeypatch):
+    import notify
+    chat = []
+    monkeypatch.setattr(notify, "post_to_chat", lambda text, **k: chat.append(text) or True)
     _insert_release(db, "https://gacc/cny")
     sender = Sender()
     sender.fail = True
     failed = notify_email.notify_gacc_email(recipient=TO, now=NOW, sender=sender)
     assert failed.sent is False and "retry" in failed.reason
+    assert len(chat) == 1 and "reporter email failed" in chat[0]
+    # A second failure for the same month does not re-alert.
+    notify_email.notify_gacc_email(recipient=TO, now=NOW, sender=sender)
+    assert len(chat) == 1
 
     sender.fail = False
     ok = notify_email.notify_gacc_email(recipient=TO, now=NOW, sender=sender)
     assert ok.sent is True
-    assert [r[0] for r in _rows(db)] == ["error", "sent"]
+    assert [r[0] for r in _rows(db)] == ["error", "error", "sent"]
 
 
 def test_stale_month_not_emailed(db):
