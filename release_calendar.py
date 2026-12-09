@@ -80,7 +80,7 @@ publishing on its real schedule never reads `overdue`.
 from __future__ import annotations
 
 import dataclasses
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 # The expectation axis vocabulary. Single source of truth shared by
 # routine_log (write guard) and the DB CHECK constraint.
@@ -367,3 +367,110 @@ def next_release_forecast(
         forecasts.append((source, due))
     forecasts.sort(key=lambda sd: (sd[1], sd[0]))
     return forecasts if limit is None else forecasts[:limit]
+
+
+# ---------------------------------------------------------------------------
+# GACC drop-day polling cadence
+# ---------------------------------------------------------------------------
+#
+# The daily Routine walks GACC twice a day. That is plenty for most of the
+# month and far too slow on drop day: on 8 Dec 2026 the November figures were
+# out (and written up elsewhere) the same day, while our next scheduled walk
+# meant the Guardian's update went out the following morning. The fast poller
+# (`scrape.py --gacc-poll`, run every few minutes by a launchd job — see
+# dev_notes/2026-12-09-gacc-drop-day-polling.md) asks this function whether
+# now is a moment worth spending a request on.
+#
+# The cadence is anchored on the *expected* publication date of the next
+# candidate month (the same calendar the overdue alert uses), read in Beijing
+# time because GACC's dates are Beijing dates and the Chinese tables land
+# ~09:30–10:30 Beijing (01:30–02:30 UTC):
+#
+#   quiet       — more than the lead window before the expected date, or the
+#                 candidate's month hasn't arrived after a month of lateness.
+#                 The fast poller does nothing; the twice-daily Routine covers
+#                 it.
+#   drop_window — from the day before the expected date (three days before
+#                 when the date is our formula estimate rather than GACC's
+#                 official schedule) through the day after it: every
+#                 GACC_POLL_DROP_INTERVAL. Covers the CN tables at ~02:00 UTC
+#                 and the English pages that follow hours to a day later.
+#   late        — past the drop window and still nothing: every
+#                 GACC_POLL_LATE_INTERVAL, for up to GACC_POLL_LATE_MAX_DAYS.
+#                 Holiday slips (Aug 2025 → 17 Sep) live here.
+#
+# The moment the month is ingested (from either site) the candidate advances
+# and the poller drops back to quiet until the next month's window opens.
+
+BEIJING = timezone(timedelta(hours=8))
+
+GACC_POLL_DROP_INTERVAL = timedelta(minutes=10)
+GACC_POLL_LATE_INTERVAL = timedelta(hours=1)
+GACC_POLL_LEAD_OFFICIAL = timedelta(days=1)
+# Formula dates are estimates: ordinary months land the 7th–10th against a
+# formula 8th, quarter-ends the 13th–15th against a formula 13th. Open earlier.
+GACC_POLL_LEAD_ESTIMATED = timedelta(days=3)
+GACC_POLL_TRAIL = timedelta(days=1)
+GACC_POLL_LATE_MAX_DAYS = 30
+
+POLL_QUIET = "quiet"
+POLL_DROP_WINDOW = "drop_window"
+POLL_LATE = "late"
+
+
+@dataclasses.dataclass(frozen=True)
+class GaccPollPlan:
+    """What the fast poller should do right now, and why.
+
+    `interval` is None in quiet mode (don't poll); otherwise the minimum gap
+    since the last GACC check before another is worth making. The remaining
+    fields are carried so the poller's one-line output (and the audit row it
+    writes when it does probe) can say which date it was keyed on."""
+
+    mode: str
+    interval: timedelta | None
+    candidate: date | None
+    expected: date | None
+    expected_is_official: bool | None
+    window_opens: date | None
+    window_closes: date | None
+
+    def describe(self) -> str:
+        if self.candidate is None:
+            return "no GACC release in the DB to anchor on"
+        source = "official" if self.expected_is_official else "estimated"
+        return (f"candidate {self.candidate:%Y-%m}, expected "
+                f"{self.expected:%Y-%m-%d} ({source}); drop window "
+                f"{self.window_opens:%Y-%m-%d}–{self.window_closes:%Y-%m-%d} "
+                "Beijing")
+
+
+def gacc_poll_plan(now: datetime, latest_period: date | None) -> GaccPollPlan:
+    """The fast-poll cadence for GACC at instant `now` (timezone-aware), given
+    the latest reference month already in the DB. Pure — no DB, no network."""
+    if now.tzinfo is None:
+        raise ValueError("gacc_poll_plan needs a timezone-aware datetime")
+    if latest_period is None:
+        return GaccPollPlan(POLL_QUIET, None, None, None, None, None, None)
+    candidate = next_period(latest_period)
+    detail = expected_publish_date_detail("gacc", candidate)
+    assert detail is not None  # gacc always has a calendar
+    expected, official = detail
+    lead = GACC_POLL_LEAD_OFFICIAL if official else GACC_POLL_LEAD_ESTIMATED
+    opens = expected - lead
+    closes = expected + GACC_POLL_TRAIL
+    today_bj = now.astimezone(BEIJING).date()
+
+    def plan(mode: str, interval: timedelta | None) -> GaccPollPlan:
+        return GaccPollPlan(mode, interval, candidate, expected, official,
+                            opens, closes)
+
+    if today_bj < opens:
+        return plan(POLL_QUIET, None)
+    if today_bj <= closes:
+        return plan(POLL_DROP_WINDOW, GACC_POLL_DROP_INTERVAL)
+    if today_bj <= expected + timedelta(days=GACC_POLL_LATE_MAX_DAYS):
+        return plan(POLL_LATE, GACC_POLL_LATE_INTERVAL)
+    # A month this late is structural (a skipped release, a broken parser),
+    # not something polling harder will fix; the overdue alert owns it.
+    return plan(POLL_QUIET, None)

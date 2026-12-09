@@ -23,3 +23,5 @@ aob/
 # Postgres dumps — defensive: backups live in ~/meridian-backups/, but
 # never accidentally commit one if it ends up inside the repo.
 *.dump
+# Local logs (the launchd GACC poller writes here).
+logs/

@@ -16,6 +16,7 @@ Usage:
 """
 
 import argparse
+import contextlib
 import dataclasses
 import logging
 import os
@@ -811,7 +812,76 @@ def _cn_discovery_note(cn: "gacc_cn.CnDiscoveryOutcome") -> str:
     return ("; " + "; ".join(parts)) if parts else ""
 
 
-def probe_source(source: str, today: date | None = None) -> str:
+# Postgres advisory-lock key serialising GACC index walks. The twice-daily
+# Routine (`--probe-source gacc`) and the drop-day fast poller (`--gacc-poll`)
+# can otherwise overlap and race on the same new release URL (both see it as
+# unprocessed, both fetch and ingest). Arbitrary constant: ASCII "gacc".
+GACC_WALK_LOCK_KEY = 0x67616363
+
+
+@contextlib.contextmanager
+def _gacc_walk_lock(*, wait: bool):
+    """Hold the GACC walk lock for the duration of the block. Yields True if
+    held. `wait=True` blocks until the other walk finishes (the Routine: it
+    should still do its walk); `wait=False` yields False at once if another
+    walk holds it (the fast poller: the other walk is doing the job). The
+    lock is session-level and dies with the connection, so a crashed walk
+    can't strand it."""
+    conn = db._conn()
+    try:
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            if wait:
+                cur.execute("SELECT pg_advisory_lock(%s)", (GACC_WALK_LOCK_KEY,))
+                held = True
+            else:
+                cur.execute("SELECT pg_try_advisory_lock(%s)", (GACC_WALK_LOCK_KEY,))
+                held = bool(cur.fetchone()[0])
+        yield held
+    finally:
+        conn.close()
+
+
+def _gacc_fast_walk_indexes(candidate: date | None, today: date) -> list[str]:
+    """The English index pages worth fetching on a fast poll: the live
+    current-year page only, not the eight static year archives the full walk
+    re-reads. Politeness: a drop-day poll every few minutes should cost GACC
+    one English request (plus the one CN index request), not nine.
+
+    Exception: December's figures publish in January, after the year has
+    turned. Where the candidate's year is behind today's, the candidate may be
+    listed on its year archive rather than the current page, so that archive
+    is fetched too (its absence is tolerated by the caller)."""
+    current = SEED_INDEXES[0][0]
+    urls = [current]
+    if candidate is not None and candidate.year < today.year:
+        urls.append(current.replace("preliminary.html",
+                                    f"preliminary{candidate.year}.html"))
+    return urls
+
+
+def _run_gacc_fast_walk(candidate: date | None, today: date) -> str | None:
+    """Walk the fast-poll index subset. Returns an error string if the
+    current-year page failed (the walk's authoritative surface), else None.
+    A failed year-archive fetch is logged and tolerated: it may simply not
+    exist yet, and the twice-daily full walk covers it either way."""
+    urls = _gacc_fast_walk_indexes(candidate, today)
+    error = None
+    for i, url in enumerate(urls):
+        try:
+            scrape_index(url, release_kind="preliminary")
+        except Exception as e:
+            if i == 0:
+                log.exception("GACC fast walk failed on %s", url)
+                error = str(e)
+            else:
+                log.warning("GACC fast walk: optional index %s unavailable: %s",
+                            url, e)
+    return error
+
+
+def probe_source(source: str, today: date | None = None, *,
+                 fast: bool = False, wait_for_lock: bool = True) -> str:
     """Always-probe one upstream source and record the outcome.
 
     For eurostat / hmrc: compute the next candidate period (max published + 1
@@ -825,136 +895,168 @@ def probe_source(source: str, today: date | None = None) -> str:
     Replaces the old SKILL.md prose that computed candidates via psql and
     guessed a 5-week eligibility gate. Returns a one-line human-readable
     outcome (also printed to stdout for the Routine to surface).
+
+    GACC only: `fast=True` walks just the live index page(s) (see
+    `_gacc_fast_walk_indexes`) instead of the full archive walk — the drop-day
+    poller's mode. GACC walks are serialised by an advisory lock; with
+    `wait_for_lock=False` a probe that finds another walk running returns a
+    "skipped" line at once and writes no routine_check_log row.
     """
     import time
-    import routine_log
 
     today = today or date.today()
     started = time.monotonic()
 
     if source == "gacc":
-        # GACC is an index walk, not a single-period fetch, so the walk always
-        # runs (it's idempotent/cached and needs no candidate to discover new
-        # releases). But it now carries the same expectation axis as the other
-        # sources: candidate = the next reference month after the latest
-        # preliminary release in the DB (all gacc SEED_INDEXES are 'preliminary',
-        # so MAX(period) is that release's month). Classify it against GACC's
-        # formula-only calendar (scheduled ≈ 8th of the following month, due-by
-        # ~12th) so a slipped release reads `overdue` on --source-status instead
-        # of a blank cell. Computed before the walk — mirroring the eurostat/hmrc
-        # branch — so a release that finally lands after slipping logs the
-        # informative new_data × overdue ("arrived, but late") for that one run,
-        # then clears next run as the latest period advances. Empty DB → no
-        # anchor → expectation stays None (the walk still runs).
-        latest = _latest_release_period("gacc")
-        candidate = release_calendar.next_period(latest) if latest else None
-        expectation = (
-            release_calendar.classify_expectation("gacc", candidate, today)
-            if candidate else None
-        )
-        before = _count_gacc_releases()
-        walk_started = datetime.now(timezone.utc)
-        # ENGLISH FIRST, Chinese as the fallback. Both sites write the same
-        # release rows (shared natural key) and English supersedes Chinese
-        # provenance when it lands, so ordering doesn't change the end state
-        # — but it does change the audit trail. Chinese-first meant that on
-        # any run where both sites had the month (the normal case whenever we
-        # were blind to the CN drop for a while), we fetched and ingested six
-        # CN tables and then immediately overwrote their source_urls with the
-        # English pages: an ingest, a snapshot and a provenance flip that
-        # never needed to happen, recorded against the preferred vintage.
-        # English-first makes the CN probe self-cancelling — its dedup is
-        # against the DB, so once the English walk has landed the month there
-        # is nothing missing and CN costs one index fetch.
-        #
-        # The timeliness play is untouched: on drop morning the English site
-        # genuinely does not have the release, so the English walk finds
-        # nothing and CN ingests exactly as before. What we give up is the
-        # incidental both-sites cross-check on catch-up runs; the normal
-        # timeline preserves it anyway (CN lands on the 7th, the English walk
-        # re-verifies those same rows on the 15th), and `gacc_cn.py verify`
-        # does it deliberately when we actually want the diff.
-        en_error = None
+        with _gacc_walk_lock(wait=wait_for_lock) as held:
+            if not held:
+                line = "gacc: skipped — another GACC walk is already running"
+                print(line)
+                return line
+            return _probe_gacc(today, started, fast=fast)
+
+    return _probe_period_source(source, today, started)
+
+
+def _probe_gacc(today: date, started: float, *, fast: bool) -> str:
+    import time
+    import routine_log
+
+    # GACC is an index walk, not a single-period fetch, so the walk always
+    # runs (it's idempotent/cached and needs no candidate to discover new
+    # releases). But it now carries the same expectation axis as the other
+    # sources: candidate = the next reference month after the latest
+    # preliminary release in the DB (all gacc SEED_INDEXES are 'preliminary',
+    # so MAX(period) is that release's month). Classify it against GACC's
+    # formula-only calendar (scheduled ≈ 8th of the following month, due-by
+    # ~12th) so a slipped release reads `overdue` on --source-status instead
+    # of a blank cell. Computed before the walk — mirroring the eurostat/hmrc
+    # branch — so a release that finally lands after slipping logs the
+    # informative new_data × overdue ("arrived, but late") for that one run,
+    # then clears next run as the latest period advances. Empty DB → no
+    # anchor → expectation stays None (the walk still runs).
+    latest = _latest_release_period("gacc")
+    candidate = release_calendar.next_period(latest) if latest else None
+    expectation = (
+        release_calendar.classify_expectation("gacc", candidate, today)
+        if candidate else None
+    )
+    before = _count_gacc_releases()
+    walk_started = datetime.now(timezone.utc)
+    # ENGLISH FIRST, Chinese as the fallback. Both sites write the same
+    # release rows (shared natural key) and English supersedes Chinese
+    # provenance when it lands, so ordering doesn't change the end state
+    # — but it does change the audit trail. Chinese-first meant that on
+    # any run where both sites had the month (the normal case whenever we
+    # were blind to the CN drop for a while), we fetched and ingested six
+    # CN tables and then immediately overwrote their source_urls with the
+    # English pages: an ingest, a snapshot and a provenance flip that
+    # never needed to happen, recorded against the preferred vintage.
+    # English-first makes the CN probe self-cancelling — its dedup is
+    # against the DB, so once the English walk has landed the month there
+    # is nothing missing and CN costs one index fetch.
+    #
+    # The timeliness play is untouched: on drop morning the English site
+    # genuinely does not have the release, so the English walk finds
+    # nothing and CN ingests exactly as before. What we give up is the
+    # incidental both-sites cross-check on catch-up runs; the normal
+    # timeline preserves it anyway (CN lands on the 7th, the English walk
+    # re-verifies those same rows on the 15th), and `gacc_cn.py verify`
+    # does it deliberately when we actually want the diff.
+    en_error = None
+    if fast:
+        en_error = _run_gacc_fast_walk(candidate, today)
+    else:
         try:
             run_scrape(urls=None, dry_run=False, force_refetch=False)
         except Exception as e:
             log.exception("GACC walk failed")
             en_error = str(e)
-        # Independent of the English walk's fate: a crashed English walk is
-        # precisely when the Chinese fallback earns its keep, so it must not
-        # be skipped (nor its note dropped) because run_scrape raised.
-        try:
-            cn = gacc_cn.probe_cn_express()
-        except Exception as e:  # probe_cn_express shouldn't raise; belt+braces
-            log.exception("CN Express discovery failed unexpectedly")
-            cn = gacc_cn.CnDiscoveryOutcome(status="unavailable", error=str(e))
-        # Counted after BOTH walks so CN ingests register as new_data and CN
-        # floor rejections surface as held-back errors, exactly as English
-        # ones do.
-        added = _count_gacc_releases() - before
-        failures = _failed_gacc_runs_since(walk_started)
-        cn_note = _cn_discovery_note(cn)
-        if en_error:
-            result, notes, error = "error", (cn_note.lstrip("; ") or None), en_error
-        elif failures:
-            # A held-back current release: an empty/partial parse, a
-            # plausibility-floor rejection, or an ingest exception on a real
-            # section-4 table is swallowed by scrape_release (writes
-            # scrape_runs 'failed', returns), so the walk doesn't raise and
-            # the count is flat. Surface it as 'error' — not the silent
-            # 'no_change' it would otherwise read as, which would mislead
-            # both --source-status and the chat notifier into treating a
-            # held-back release as a quiet day. Historical dead-ends
-            # (unparseable pages, floor-rejects superseded by a live
-            # sibling) land 'no_parser', not 'failed', so they don't light
-            # this up — see _failed_gacc_runs_since.
-            result = "error"
-            notes = (f"held back {len(failures)} release(s) this walk"
-                     + (f"; +{added} ingested" if added > 0 else "")
-                     + cn_note)
-            error = " | ".join(failures)
-        elif added > 0:
-            result, notes, error = (
-                "new_data", f"fetched {added} new releases" + cn_note, None)
-        else:
-            result, notes, error = (
-                "no_change",
-                "walked indexes, no new releases" + cn_note, None)
-        # The alerting axis, orthogonal to `result`: a CN-blocked run is an
-        # ordinary no_change as far as the English walk is concerned, but it
-        # is the one state where a human has to do something (harvest the
-        # attachment ids and bridge them). Recorded structurally so the
-        # notifier never pattern-matches the prose in `notes`.
-        # published-awaiting-bytes outranks challenged: we KNOW the release is
-        # out and can act, versus we can't see whether it is.
-        #
-        # Between the two sits cn_release_due: blind to the Chinese index,
-        # but GACC's own schedule says the month is due and we still don't
-        # hold it. The calendar stands in for the index we can't read — the
-        # drop-day prompt that was missing on 2026-12-08 (the challenged
-        # signal alone never escalates, because escalation needs the index).
-        signal = None
-        still_missing = (
-            candidate is not None
-            and (_latest_release_period("gacc") or date.min) < candidate)
-        if cn.pending:
-            signal = routine_log.SIGNAL_CN_PUBLISHED_AWAITING_BYTES
-        elif (cn.status in ("challenged", "unavailable")
-              and expectation == release_calendar.DUE and still_missing):
-            signal = routine_log.SIGNAL_CN_RELEASE_DUE
-        elif cn.status == "challenged":
-            signal = routine_log.SIGNAL_CN_CHALLENGED
-        duration_ms = int((time.monotonic() - started) * 1000)
-        routine_log.log_check("gacc", result, expectation=expectation,
-                              candidate_period=candidate, notes=notes,
-                              error=error, duration_ms=duration_ms,
-                              signal=signal)
-        line = (f"gacc: {result} × {expectation or '—'}"
-                + (f" (candidate {candidate:%Y-%m})" if candidate else "")
-                + (f" — {notes}" if notes else "")
-                + (f" — {error}" if error else ""))
-        print(line)
-        return line
+    # Independent of the English walk's fate: a crashed English walk is
+    # precisely when the Chinese fallback earns its keep, so it must not
+    # be skipped (nor its note dropped) because run_scrape raised.
+    try:
+        cn = gacc_cn.probe_cn_express()
+    except Exception as e:  # probe_cn_express shouldn't raise; belt+braces
+        log.exception("CN Express discovery failed unexpectedly")
+        cn = gacc_cn.CnDiscoveryOutcome(status="unavailable", error=str(e))
+    # Counted after BOTH walks so CN ingests register as new_data and CN
+    # floor rejections surface as held-back errors, exactly as English
+    # ones do.
+    added = _count_gacc_releases() - before
+    failures = _failed_gacc_runs_since(walk_started)
+    cn_note = _cn_discovery_note(cn)
+    if en_error:
+        result, notes, error = "error", (cn_note.lstrip("; ") or None), en_error
+    elif failures:
+        # A held-back current release: an empty/partial parse, a
+        # plausibility-floor rejection, or an ingest exception on a real
+        # section-4 table is swallowed by scrape_release (writes
+        # scrape_runs 'failed', returns), so the walk doesn't raise and
+        # the count is flat. Surface it as 'error' — not the silent
+        # 'no_change' it would otherwise read as, which would mislead
+        # both --source-status and the chat notifier into treating a
+        # held-back release as a quiet day. Historical dead-ends
+        # (unparseable pages, floor-rejects superseded by a live
+        # sibling) land 'no_parser', not 'failed', so they don't light
+        # this up — see _failed_gacc_runs_since.
+        result = "error"
+        notes = (f"held back {len(failures)} release(s) this walk"
+                 + (f"; +{added} ingested" if added > 0 else "")
+                 + cn_note)
+        error = " | ".join(failures)
+    elif added > 0:
+        result, notes, error = (
+            "new_data", f"fetched {added} new releases" + cn_note, None)
+    else:
+        result, notes, error = (
+            "no_change",
+            "walked indexes, no new releases" + cn_note, None)
+    if fast:
+        # Audit trail: say which walk produced this row, so a no_change from
+        # the live-index-only poll is never read as "the archives were
+        # re-checked too".
+        notes = ((notes + "; ") if notes else "") + "fast poll (live index only)"
+    # The alerting axis, orthogonal to `result`: a CN-blocked run is an
+    # ordinary no_change as far as the English walk is concerned, but it
+    # is the one state where a human has to do something (harvest the
+    # attachment ids and bridge them). Recorded structurally so the
+    # notifier never pattern-matches the prose in `notes`.
+    # published-awaiting-bytes outranks challenged: we KNOW the release is
+    # out and can act, versus we can't see whether it is.
+    #
+    # Between the two sits cn_release_due: blind to the Chinese index,
+    # but GACC's own schedule says the month is due and we still don't
+    # hold it. The calendar stands in for the index we can't read — the
+    # drop-day prompt that was missing on 2026-12-08 (the challenged
+    # signal alone never escalates, because escalation needs the index).
+    signal = None
+    still_missing = (
+        candidate is not None
+        and (_latest_release_period("gacc") or date.min) < candidate)
+    if cn.pending:
+        signal = routine_log.SIGNAL_CN_PUBLISHED_AWAITING_BYTES
+    elif (cn.status in ("challenged", "unavailable")
+          and expectation == release_calendar.DUE and still_missing):
+        signal = routine_log.SIGNAL_CN_RELEASE_DUE
+    elif cn.status == "challenged":
+        signal = routine_log.SIGNAL_CN_CHALLENGED
+    duration_ms = int((time.monotonic() - started) * 1000)
+    routine_log.log_check("gacc", result, expectation=expectation,
+                          candidate_period=candidate, notes=notes,
+                          error=error, duration_ms=duration_ms,
+                          signal=signal)
+    line = (f"gacc: {result} × {expectation or '—'}"
+            + (f" (candidate {candidate:%Y-%m})" if candidate else "")
+            + (f" — {notes}" if notes else "")
+            + (f" — {error}" if error else ""))
+    print(line)
+    return line
+
+
+def _probe_period_source(source: str, today: date, started: float) -> str:
+    import time
+    import routine_log
 
     if source not in ("eurostat", "hmrc"):
         raise ValueError(f"unknown probe source {source!r}")
@@ -1019,6 +1121,87 @@ def probe_source(source: str, today: date | None = None) -> str:
     )
     print(line)
     return line
+
+
+def _last_gacc_check() -> tuple[datetime, str] | None:
+    """(checked_at, result) of the most recent GACC probe row, any caller."""
+    with db.transaction() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT checked_at, result FROM routine_check_log "
+            "WHERE source = 'gacc' ORDER BY checked_at DESC, id DESC LIMIT 1")
+        row = cur.fetchone()
+    return (row[0], row[1]) if row else None
+
+
+def gacc_poll(now: datetime | None = None, *, force: bool = False,
+              skip_llm: bool = False) -> str:
+    """One tick of the drop-day fast poller (`--gacc-poll`).
+
+    Designed to be fired every few minutes by an OS scheduler (launchd), and
+    to cost nothing on the ~27 days a month when nothing is due: it consults
+    `release_calendar.gacc_poll_plan` and, unless the cadence says a check is
+    due (and none — from this poller or the Routine — happened within the
+    interval), it exits without touching the network or writing a row.
+
+    When a check is due it runs the GACC probe in fast mode (live index pages
+    only; the CN Express fallback included), which writes the usual
+    routine_check_log row. On new data it then runs the GACC update track
+    (same as `--gacc-update-run`, publish-ready bundle; it does not upload to
+    the portal) and, after any real check, the idempotent Chat notifier, so
+    a new month, a held-back release or a CN-side `published_awaiting_bytes`
+    reaches the Space within minutes instead of at the next Routine fire.
+
+    `force=True` ignores the cadence (but still yields to a running walk)."""
+    now = now or datetime.now(timezone.utc)
+    plan = release_calendar.gacc_poll_plan(now, _latest_release_period("gacc"))
+    if not force:
+        if plan.interval is None:
+            line = f"gacc-poll: quiet — {plan.describe()}"
+            print(line)
+            return line
+        last = _last_gacc_check()
+        if last is not None and now - last[0] < plan.interval:
+            due = last[0] + plan.interval
+            line = (f"gacc-poll: {plan.mode}, not due until "
+                    f"{due.astimezone(timezone.utc):%H:%M} UTC — "
+                    f"{plan.describe()}")
+            print(line)
+            return line
+
+    head = f"gacc-poll: {plan.mode} — {plan.describe()}"
+    print(head)
+    before = _last_gacc_check()
+    probe_line = probe_source("gacc", fast=True, wait_for_lock=False)  # prints
+    lines = [head, probe_line]
+    if _last_gacc_check() == before:
+        # Yielded to a walk already in progress: no row was written, and the
+        # other walk (Routine or an overlapping tick) owns the follow-up.
+        return "\n".join(lines)
+
+    last = _last_gacc_check()
+    if last is not None and last[1] == "new_data":
+        try:
+            gacc_result = periodic.run_gacc_update(
+                force=False, out_dir=None, skip_llm=skip_llm)
+            log.info("gacc-update (from poll): %s", gacc_result.reason)
+            lines.append(gacc_result.summary())
+            print(lines[-1])
+        except Exception as e:
+            # The ingest already landed and is logged; the next Routine fire's
+            # chained --gacc-update-run retries the update. Don't let it stop
+            # the notifier from announcing the data.
+            log.exception("GACC update after poll failed")
+            lines.append(f"gacc-update failed: {e}")
+            print(lines[-1])
+
+    try:
+        import notify
+        lines.append(notify.notify_new_data().summary())
+    except Exception as e:
+        log.exception("Chat notify after poll failed")
+        lines.append(f"notify failed: {e}")
+    print(lines[-1])
+    return "\n".join(lines)
 
 
 def _parse_period(s: str) -> date:
@@ -1216,7 +1399,8 @@ def main() -> None:
         "--force", action="store_true",
         help="With --periodic-run / --gacc-update-run: skip the idempotency "
              "check and re-run regardless of whether the current period has "
-             "already been published on that track.",
+             "already been published on that track. With --gacc-poll: check "
+             "now, ignoring the drop-day cadence.",
     )
     p.add_argument(
         "--skip-llm", action="store_true",
@@ -1440,6 +1624,21 @@ def main() -> None:
         ),
     )
     p.add_argument(
+        "--gacc-poll", action="store_true",
+        help=(
+            "One tick of the GACC drop-day fast poller, meant to be fired "
+            "every few minutes by launchd (scripts/launchd/). Checks only "
+            "around GACC's expected release date (from the publication "
+            "calendar): every 10 min from the day before through the day "
+            "after, hourly while late, otherwise does nothing — no request, "
+            "no log row. When it does check: fast GACC probe (live index + "
+            "CN Express), then on new data the GACC update track, then "
+            "--notify-chat. --force ignores the cadence; --skip-llm passes "
+            "through to the update. See "
+            "dev_notes/2026-12-09-gacc-drop-day-polling.md."
+        ),
+    )
+    p.add_argument(
         "--source-status", action="store_true",
         help=(
             "Print a rolled-up debug view of routine_check_log: per "
@@ -1520,6 +1719,10 @@ def main() -> None:
 
     if args.probe_source:
         probe_source(args.probe_source)
+        return
+
+    if args.gacc_poll:
+        gacc_poll(force=args.force, skip_llm=args.skip_llm)
         return
 
     if args.log_check:

@@ -211,6 +211,8 @@ python scrape.py --periodic-run --skip-llm                    # skip the LLM lea
 # Source freshness monitoring — always-probe + publication-calendar expectation (none_expected/due/overdue)
 python scrape.py --probe-source eurostat                      # probe one source (also: hmrc, gacc); records result + expectation
 python scrape.py --source-status                              # rolled-up per-source view of routine_check_log
+python scrape.py --gacc-poll                                  # GACC drop-day fast poller tick (launchd, every 5 min); no-op away from release days
+scripts/launchd/install_gacc_poll.sh                          # install it as a launchd agent (--remove to uninstall)
 
 # Publish a generated bundle to Google Drive — a deliberate hand-run step (never auto-published)
 python scrape.py --upload-to-drive exports/2026-05-15-1430    # .docx → Google Docs, .xlsx → Sheet; needs a --docx bundle
