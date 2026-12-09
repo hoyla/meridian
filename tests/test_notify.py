@@ -345,16 +345,53 @@ def test_posts_when_cn_is_published_but_bytes_are_unfetchable(clean_db, stub_pos
     assert "real browser" in msg
 
 
-def test_posts_when_cn_discovery_is_challenge_blocked(clean_db, stub_post):
+def test_challenged_alone_no_longer_pings(clean_db, stub_post):
+    """2026-12-09: from the operator's machine `cn_challenged` is the steady
+    state, so its once-per-spell alert fired once (August 2026) and then
+    never again, leaving drop day silent. It is still logged, but the alert
+    now comes from the calendar (`cn_release_due`) instead."""
     routine_log.log_check("gacc", "no_change")
     routine_log.log_check(
         "gacc", "no_change", candidate_period=date(2026, 7, 1),
         notes="walked indexes, no new releases; CN index behind the JS-challenge WAF",
         signal=routine_log.SIGNAL_CN_CHALLENGED,
     )
-    assert notify.notify_new_data().posted is True
+    assert notify.notify_new_data().posted is False
+    assert stub_post.calls == []
+
+
+def test_posts_on_drop_day_when_blind_to_the_chinese_site(clean_db, stub_post):
+    routine_log.log_check("gacc", "no_change",
+                          signal=routine_log.SIGNAL_CN_CHALLENGED)
+    routine_log.log_check(
+        "gacc", "no_change", expectation="due",
+        candidate_period=date(2026, 11, 1),
+        signal=routine_log.SIGNAL_CN_RELEASE_DUE,
+    )
+    res = notify.notify_new_data()
+    assert res.posted is True
     msg = stub_post.calls[0]
-    assert "can't see whether" in msg or "can’t see whether" in msg
+    assert "action needed" in msg.lower()
+    assert "2026-11" in msg
+    assert "8 Dec 2026" in msg            # the scheduled date, from the calendar
+    assert "harvest-ingest" in msg        # the remediation, not just the diagnosis
+    assert "real browser" in msg
+
+
+def test_drop_day_alert_fires_once_then_again_next_month(clean_db, stub_post):
+    def _run(signal, period=date(2026, 11, 1)):
+        routine_log.log_check("gacc", "no_change", candidate_period=period,
+                              signal=signal)
+        return notify.notify_new_data().posted
+
+    assert _run(routine_log.SIGNAL_CN_CHALLENGED) is False
+    assert _run(routine_log.SIGNAL_CN_RELEASE_DUE) is True
+    assert _run(routine_log.SIGNAL_CN_RELEASE_DUE) is False   # same spell
+    # English lands; back to the blind steady state — silent.
+    assert _run(routine_log.SIGNAL_CN_CHALLENGED, date(2026, 12, 1)) is False
+    # Next month's drop day pings again.
+    assert _run(routine_log.SIGNAL_CN_RELEASE_DUE, date(2026, 12, 1)) is True
+    assert len(stub_post.calls) == 2
 
 
 def test_blocked_does_not_refire_while_still_blocked(clean_db, stub_post):
@@ -373,12 +410,12 @@ def test_blocked_does_not_refire_while_still_blocked(clean_db, stub_post):
     assert len(stub_post.calls) == 1
 
 
-def test_escalation_from_challenged_to_published_refires(clean_db, stub_post):
-    """Spells are per-signal: 'we can't see' → 'it's out, go get it' is new
+def test_escalation_from_due_to_published_refires(clean_db, stub_post):
+    """Spells are per-signal: 'it's scheduled' → 'it's out, go get it' is new
     information and must ping, not be swallowed as a continuation."""
     routine_log.log_check("gacc", "no_change")
     routine_log.log_check("gacc", "no_change",
-                          signal=routine_log.SIGNAL_CN_CHALLENGED)
+                          signal=routine_log.SIGNAL_CN_RELEASE_DUE)
     assert notify.notify_new_data().posted is True
     routine_log.log_check(
         "gacc", "no_change",

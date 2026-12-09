@@ -101,13 +101,27 @@ def _missing_months(
 #       real browser and run `gacc_cn.py bridge`.
 #   cn_challenged — the Chinese index answered with the JS-challenge WAF
 #       shell, so CN discovery is blind. We do not know whether the release is
-#       out; the English walk is all we have this run.
+#       out; the English walk is all we have this run. Logged, but NOT
+#       alerted on (2026-12-09): from the operator's machine this is the
+#       steady state, so its one-per-spell alert fired once in August 2026
+#       and never again — which left the November 2026 drop day silent.
+#   cn_release_due — GACC's official schedule says the candidate month is
+#       due (scheduled date reached, within grace), the DB still lacks it
+#       after both walks, and CN discovery is blind. The calendar stands in
+#       for the index we can't read: on drop day this is the alert that
+#       prompts the browser-assisted harvest. See
+#       dev_notes/2026-12-09-gacc-chinese-access-options-review.md.
 SIGNAL_CN_PUBLISHED_AWAITING_BYTES = "cn_published_awaiting_bytes"
 SIGNAL_CN_CHALLENGED = "cn_challenged"
+SIGNAL_CN_RELEASE_DUE = "cn_release_due"
 VALID_SIGNALS: frozenset[str] = frozenset({
     SIGNAL_CN_PUBLISHED_AWAITING_BYTES,
     SIGNAL_CN_CHALLENGED,
+    SIGNAL_CN_RELEASE_DUE,
 })
+# Signals that are recorded for the audit trail and --source-status but never
+# ping the chat on their own.
+QUIET_SIGNALS: frozenset[str] = frozenset({SIGNAL_CN_CHALLENGED})
 
 
 def log_check(
