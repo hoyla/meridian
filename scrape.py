@@ -1147,9 +1147,10 @@ def gacc_poll(now: datetime | None = None, *, force: bool = False,
     only; the CN Express fallback included), which writes the usual
     routine_check_log row. On new data it then runs the GACC update track
     (same as `--gacc-update-run`, publish-ready bundle; it does not upload to
-    the portal) and, after any real check, the idempotent Chat notifier, so
-    a new month, a held-back release or a CN-side `published_awaiting_bytes`
-    reaches the Space within minutes instead of at the next Routine fire.
+    the portal) and, after any real check, the idempotent Chat notifier and
+    reporter email, so a new month, a held-back release or a CN-side
+    `published_awaiting_bytes` reaches the Space (and a new month reaches the
+    reporters' group) within minutes instead of at the next Routine fire.
 
     `force=True` ignores the cadence (but still yields to a running walk)."""
     now = now or datetime.now(timezone.utc)
@@ -1200,6 +1201,18 @@ def gacc_poll(now: datetime | None = None, *, force: bool = False,
     except Exception as e:
         log.exception("Chat notify after poll failed")
         lines.append(f"notify failed: {e}")
+    print(lines[-1])
+
+    # Reporter email, so "at ingest" means minutes, not the next Routine fire.
+    # Runs after the GACC update so its findings line can report this run.
+    # Idempotent per GACC month (notification_sends), so calling it on every
+    # real check is a cheap no-op except on the tick that ingests a new month.
+    try:
+        import notify_email
+        lines.append(notify_email.notify_gacc_email().summary())
+    except Exception as e:
+        log.exception("Reporter email after poll failed")
+        lines.append(f"notify-email failed: {e}")
     print(lines[-1])
     return "\n".join(lines)
 

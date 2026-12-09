@@ -17,6 +17,7 @@ import pytest
 
 import gacc_cn
 import notify
+import notify_email
 import periodic
 import release_calendar as rc
 import scrape
@@ -107,7 +108,7 @@ def test_fast_walk_indexes():
 def poll_env(clean_db, test_db_url, monkeypatch):
     """Seed GACC through 2026-10 (candidate 2026-11, expected 8 Dec) and mock
     every outward-facing step, recording calls."""
-    calls = {"index": [], "update": 0, "notify": 0, "full_walk": 0}
+    calls = {"index": [], "update": 0, "notify": 0, "email": 0, "full_walk": 0}
     _seed(test_db_url, date(2026, 10, 1))
     monkeypatch.setattr(gacc_cn, "probe_cn_express",
                         lambda *a, **k: gacc_cn.CnDiscoveryOutcome(status="no_new"))
@@ -132,6 +133,11 @@ def poll_env(clean_db, test_db_url, monkeypatch):
         calls["notify"] += 1
         return notify.NotifyResult(posted=False, reason="test")
     monkeypatch.setattr(notify, "notify_new_data", _notify)
+
+    def _email(**k):
+        calls["email"] += 1
+        return notify_email.EmailResult(sent=False, reason="test")
+    monkeypatch.setattr(notify_email, "notify_gacc_email", _email)
     calls["url"] = test_db_url
     return calls
 
@@ -163,6 +169,7 @@ def test_quiet_tick_touches_nothing(poll_env):
     out = scrape.gacc_poll(now=_bj(2026, 11, 25))
     assert out.startswith("gacc-poll: quiet")
     assert poll_env["index"] == [] and poll_env["notify"] == 0
+    assert poll_env["email"] == 0
     assert _gacc_rows(poll_env["url"]) == []
 
 
@@ -213,6 +220,7 @@ def test_new_data_runs_the_gacc_update_then_notifies(poll_env, monkeypatch):
     out = scrape.gacc_poll(now=_bj(2026, 12, 8, 10, 30))
     assert _gacc_rows(poll_env["url"])[-1][0] == "new_data"
     assert poll_env["update"] == 1 and poll_env["notify"] == 1
+    assert poll_env["email"] == 1           # reporters hear within the tick
     assert "gacc-update: fired" in out
     # Next tick: the candidate has advanced to 2026-12 (Jan 2027) → quiet.
     assert scrape.gacc_poll(now=_bj(2026, 12, 8, 10, 45)).startswith("gacc-poll: quiet")
@@ -235,6 +243,7 @@ def test_yields_to_a_walk_already_running(poll_env, monkeypatch):
         holder.close()
     assert "another GACC walk is already running" in out
     assert poll_env["index"] == [] and poll_env["notify"] == 0
+    assert poll_env["email"] == 0
     assert _gacc_rows(poll_env["url"]) == []
 
 
