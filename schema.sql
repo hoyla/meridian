@@ -47,11 +47,18 @@ CREATE TABLE releases (
     -- the title disagreeing with the page's "Unit:" annotation); this
     -- constraint prevents the corrupted state from committing. Other
     -- sources keep both columns NULL and are unaffected.
+    -- Section 1 (headline totals, ingested since 2026-12-16) prints dollars
+    -- in "USD 100 Million"; every other ingested section uses "USD1 Million".
+    -- Each section accepts only its own pair, because the two differ by a
+    -- factor of 100. See migrations/2026-12-16-gacc-section1-unit-pair.sql.
     CONSTRAINT releases_gacc_unit_consistent CHECK (
             source <> 'gacc'
          OR unit IS NULL
          OR (currency = 'CNY' AND unit = 'CNY 100 Million')
-         OR (currency = 'USD' AND unit = 'USD1 Million')
+         OR (currency = 'USD' AND unit = 'USD1 Million'
+             AND section_number IS DISTINCT FROM 1)
+         OR (currency = 'USD' AND unit = 'USD 100 Million'
+             AND section_number = 1)
     )
 );
 -- Per-source natural identity, expressed as partial unique indexes.

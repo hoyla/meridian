@@ -440,6 +440,15 @@ _GACC_CURRENCY_UNIT_PAIRS = {
     "USD": "USD1 Million",
 }
 
+# Section 1 (headline totals) prints dollars in "USD 100 Million", not the
+# "USD1 Million" of every other ingested table. Keep in step with
+# parse._SECTION1_CANONICAL_UNIT and the releases_gacc_unit_consistent CHECK
+# (schema.sql; migrations/2026-12-16-gacc-section1-unit-pair.sql).
+_GACC_SECTION1_CURRENCY_UNIT_PAIRS = {
+    "CNY": "CNY 100 Million",
+    "USD": "USD 100 Million",
+}
+
 
 def _assert_currency_unit_consistent(meta: "ReleaseMetadata") -> None:
     """Refuse to persist a GACC release whose (currency, unit) pair is mismatched.
@@ -449,19 +458,29 @@ def _assert_currency_unit_consistent(meta: "ReleaseMetadata") -> None:
     aggregate analysers then applied the USD scale to CNY-denominated
     observations and inflated every bilateral 12mo headline by ~0.6-0.7%.
 
+    The expected unit depends on the section: section 1 has its own dollar
+    scale (see `_GACC_SECTION1_CURRENCY_UNIT_PAIRS`). A section-1 release
+    stored with the by-country scale, or the reverse, would be out by a
+    factor of 100 once `parse_unit_scale` is applied, so each section accepts
+    only its own pair.
+
     `unit` may be NULL for the early-2018 historical releases whose pages
     omit the annotation entirely — only enforce the pair when both fields
-    are populated. Extend `_GACC_CURRENCY_UNIT_PAIRS` if GACC ever
-    introduces a new (currency, unit) combination.
+    are populated. Extend the pair tables if GACC ever introduces a new
+    (currency, unit) combination.
     """
     if meta.unit is None or meta.currency is None:
         return
-    expected = _GACC_CURRENCY_UNIT_PAIRS.get(meta.currency)
+    pairs = (
+        _GACC_SECTION1_CURRENCY_UNIT_PAIRS if meta.section_number == 1
+        else _GACC_CURRENCY_UNIT_PAIRS
+    )
+    expected = pairs.get(meta.currency)
     if expected is None:
         raise ValueError(
             f"GACC release {meta.source_url}: unrecognised currency "
             f"{meta.currency!r} (expected one of "
-            f"{sorted(_GACC_CURRENCY_UNIT_PAIRS)}). Refusing to persist."
+            f"{sorted(pairs)}). Refusing to persist."
         )
     if meta.unit != expected:
         raise ValueError(

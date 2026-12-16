@@ -390,11 +390,13 @@ def test_observation_count_is_consistent():
 
 
 # --- currency/unit floor scoping (2026-07-08 false-positive fix) ------------
-# The `_CANONICAL_GACC_UNIT` floor in extract_metadata guards section 4 — the
-# only section we ingest. Section-1 "Total Values" pages legitimately carry
-# `Unit: USD 100 Million` (亿美元), which agrees with the title on currency but
-# differs on scale. Before the fix they tripped the floor's "self-inconsistent"
-# ValueError; now they fall through to the no_parser path unchanged. See
+# The `_CANONICAL_GACC_UNIT` floor in extract_metadata guards sections 4, 5 and
+# 6. Section-1 "Total Values" pages legitimately carry `Unit: USD 100 Million`
+# (亿美元), which agrees with the title on currency but differs on scale.
+# Before the 2026-07-08 fix they tripped the floor's "self-inconsistent"
+# ValueError. Section 1 has been parsed since 2026-12-16 and has its own
+# canonical pair; the parser itself is covered in
+# tests/test_gacc_section1_parser.py. See
 # dev_notes/2026-07-08-gacc-section1-usd-floor-false-positive.md.
 
 _SECTION1_USD_HTML = """
@@ -408,22 +410,24 @@ _SECTION1_USD_HTML = """
 
 def test_section1_usd_100_million_metadata_is_not_floored():
     """The real d7718500 shape: a section-1 USD headline-totals page whose Unit
-    row reads 'USD 100 Million'. The floor must NOT fire — title and Unit agree
-    on currency (only the scale differs), and section 1 is never ingested. The
-    raw unit passes through untouched (no canonical coercion off section 4)."""
+    row reads 'USD 100 Million'. The section-4 floor must NOT fire — title and
+    Unit agree on currency, and 'USD 100 Million' is section 1's own unit."""
     meta = extract_metadata(
         BeautifulSoup(_SECTION1_USD_HTML, "lxml"),
         "http://english.customs.gov.cn/Statics/d7718500-x.html",
     )
     assert meta.section_number == 1
     assert meta.currency == "USD"
-    assert meta.unit == "USD 100 Million"  # left as-is, not coerced to 'USD1 Million'
+    assert meta.unit == "USD 100 Million"  # not coerced to 'USD1 Million'
+    assert meta.unit_printed == "USD 100 Million"
 
 
-def test_section1_usd_page_lands_no_parser_not_floor_error():
-    """End-to-end: the page must reach the section-dispatch NotImplementedError
-    (recorded as status='no_parser', terminal) rather than a floor ValueError
-    (status='failed', retried every walk — the twice-daily false alarm)."""
+def test_section1_page_without_a_table_lands_no_parser():
+    """A section-1 title on a page with no article table (this stub has no
+    .atcl-cnt) is a page there is nothing to parse on: it must raise
+    NotImplementedError (recorded 'no_parser', terminal) and not a ValueError
+    (recorded 'failed', retried every walk — the twice-daily false alarm of
+    July 2026)."""
     with pytest.raises(NotImplementedError):
         parse_html(
             _SECTION1_USD_HTML.encode(),

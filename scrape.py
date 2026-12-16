@@ -116,12 +116,13 @@ def scrape_release(
         if not result.observations:
             # A GACC page that fetched (HTTP 200) and parsed without raising
             # but yielded ZERO observations is not a benign "no data yet"
-            # state: GACC publishes a release only once the table exists, and
-            # section 4 is the only section we parse. An empty parse almost
-            # always means the structural row detector skipped every row
-            # because the column layout drifted — _parse_section_4_by_country
-            # keeps only <tr>s with exactly the expected cell count, so one
-            # added or removed column zeroes the whole parse. Record a FAILURE
+            # state: GACC publishes a release only once the table exists. An
+            # empty parse almost always means the structural row detector
+            # skipped every row because the column layout drifted —
+            # _parse_section_4_by_country keeps only <tr>s with exactly the
+            # expected cell count, so one added or removed column zeroes the
+            # whole parse; _parse_section_1_totals returns nothing when it
+            # cannot vouch for the headline table. Record a FAILURE
             # and create NO release row, matching the Eurostat/HMRC contract of
             # never writing a release on an empty parse. A phantom release here
             # reads as "new data" to the overdue-release alert and feeds a
@@ -138,10 +139,7 @@ def scrape_release(
             if not dry_run:
                 db.finish_run(run_id, status="failed", error_message=msg)
             return
-        floor_reason = (
-            parse.section4_floor_check(result.observations, meta)
-            or parse.section56_floor_check(result.observations, meta)
-        )
+        floor_reason = parse.release_floor_check(result.observations, meta)
         if floor_reason:
             # A parse can clear the empty guard yet still be *partial* — some
             # rows dropped by column-layout drift, or a truncated preliminary
@@ -200,15 +198,32 @@ def scrape_release(
             db.finish_run(run_id, status="failed", error_message=str(e))
 
 
-def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
+def _observation_values(observations: list[dict[str, Any]]) -> dict[tuple, Any]:
+    """The values a parse yielded, keyed by the same dimensions
+    db.upsert_observations versions on. Used to tell whether two pages for
+    one release print the same figures."""
+    return {
+        (
+            o.get("period_kind"), o.get("flow"), o.get("partner_country"),
+            o.get("hs_code"), o.get("commodity_label"),
+        ): (o.get("value"), o.get("quantity"))
+        for o in observations
+    }
+
+
+def replay_gacc_snapshots(
+    dry_run: bool = False, *, outcomes: list[dict[str, Any]] | None = None,
+) -> dict[str, int]:
     """Re-parse stored GACC snapshots for URLs whose latest terminal run is
     'no_parser', persisting releases + observations for any page a
     newly-shipped parser now understands. Zero requests to GACC — the bytes
     come from `source_snapshots` (newest snapshot per URL). Built for the
     section-5/6 commodity parser backfill
-    (dev_notes/2026-07-14-gacc-commodity-highlights.md), but generic: any
-    future parser addition can reuse it instead of --force-refetch's
-    thousands of live re-fetches.
+    (dev_notes/2026-07-14-gacc-commodity-highlights.md), reused for the
+    section-1 headline totals
+    (dev_notes/2026-12-16-comparative-facts-and-published-figures.md), and
+    generic: any future parser addition can reuse it instead of
+    --force-refetch's thousands of live re-fetches.
 
     Contract: writes DB rows ONLY on a fully-successful parse (release +
     observations + a fresh 'success' scrape_run for provenance; its
@@ -221,12 +236,45 @@ def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
     URL back on the live walker's retry path every walk, churning fetches
     against a static page. Floor-fails in the summary are an investigate-by-
     hand signal. Idempotent: replayed successes are terminal, so a re-run
-    skips them (same guard as the walker)."""
+    skips them (same guard as the walker).
+
+    Order of persistence. Every page is parsed first, then persisted sorted by
+    (section, currency, period, publication date, first fetch, URL). GACC
+    sometimes posts a second page for a release it has already published;
+    db.upsert_observations versions a changed value in the order it sees the
+    pages, so the later-published page must be applied last for the highest
+    `version_seen` to be the newest figure. (URL order, which this function
+    used until 2026-12-16, is UUID order and says nothing about recency.)
+
+    `outcomes`, when a list is passed, receives one dict per stored page the
+    parser recognised or tripped on — url, snapshot_id, outcome, section,
+    currency, period, release_kind, publication_date, detail — so the caller
+    can print an inventory (`format_replay_inventory`). Pages that simply
+    still have no parser are counted, not listed."""
     counts = {
         "urls_considered": 0, "parsed": 0, "persisted": 0,
         "still_no_parser": 0, "skipped_missing_title_fields": 0,
+        "currency_unit_mismatch": 0,
         "floor_failed": 0, "empty_parse": 0, "errored": 0,
     }
+
+    def _note(url, snapshot_id, outcome, meta=None, detail=None) -> None:
+        if outcomes is None:
+            return
+        outcomes.append({
+            "url": url, "snapshot_id": snapshot_id, "outcome": outcome,
+            "section": meta.section_number if meta else None,
+            "currency": meta.currency if meta else None,
+            "period": meta.period if meta else None,
+            "release_kind": (
+                None if meta is None
+                else "preliminary_jan_feb" if meta.is_jan_feb_combined
+                else "preliminary"
+            ),
+            "publication_date": meta.publication_date if meta else None,
+            "detail": detail,
+        })
+
     import psycopg2
     with psycopg2.connect(os.environ["DATABASE_URL"]) as conn, conn.cursor() as cur:
         # Newest snapshot per URL, restricted to URLs whose most recent
@@ -246,10 +294,16 @@ def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
                 SELECT DISTINCT ON (s.url) s.url, s.id, s.content_bytes
                   FROM source_snapshots s
               ORDER BY s.url, s.fetched_at DESC
+            ),
+            first_fetch AS (
+                SELECT url, MIN(fetched_at) AS first_fetched_at
+                  FROM source_snapshots
+              GROUP BY url
             )
-            SELECT ls.url, ls.id, ls.content_bytes
+            SELECT ls.url, ls.id, ls.content_bytes, ff.first_fetched_at
               FROM terminal t
               JOIN latest_snap ls ON ls.url = t.source_url
+              JOIN first_fetch ff ON ff.url = ls.url
              WHERE t.status = 'no_parser'
           ORDER BY ls.url
             """
@@ -258,13 +312,30 @@ def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
     counts["urls_considered"] = len(rows)
     log.info("Replay: %d no_parser GACC URLs with stored snapshots", len(rows))
 
-    for url, snapshot_id, content in rows:
+    candidates: list[tuple[Any, ...]] = []
+    for url, snapshot_id, content, first_fetched_at in rows:
         try:
             result = parse.parse_html(bytes(content), url)
         except NotImplementedError:
-            # Still no parser for this page (sections 1/2/3, historical
+            # Still no parser for this page (sections 2/3, historical
             # shapes) — the existing no_parser row stays authoritative.
             counts["still_no_parser"] += 1
+            continue
+        except parse.CurrencyUnitMismatch as e:
+            # The page's title and Unit row disagree. Not persisted; listed in
+            # the inventory because, unlike the date-less titles below, this
+            # is a page the parser recognised and refused.
+            log.warning("Replay: currency/unit mismatch for %s (snapshot %d): %s",
+                        url, snapshot_id, e)
+            counts["currency_unit_mismatch"] += 1
+            if outcomes is not None:
+                outcomes.append({
+                    "url": url, "snapshot_id": snapshot_id,
+                    "outcome": "currency_unit_mismatch", "section": e.section,
+                    "currency": e.currency, "period": e.period,
+                    "release_kind": None, "publication_date": None,
+                    "detail": str(e),
+                })
             continue
         except ValueError as e:
             # 2018-era / annual-cumulative titles that omit the date or
@@ -273,7 +344,8 @@ def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
             # snapshot replay doesn't have. Verified 2026-07-14: all 183 such
             # pages are shapes we never ingest (by-trade-mode, January-December
             # annuals, Jan-2018 currency-less) — skipping loses nothing the
-            # walker didn't already terminally skip.
+            # walker didn't already terminally skip. Counted, not listed in
+            # the inventory.
             log.info("Replay: title lacks date/currency for %s (snapshot %d): %s",
                      url, snapshot_id, e)
             counts["skipped_missing_title_fields"] += 1
@@ -282,6 +354,7 @@ def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
             log.warning("Replay parse errored for %s (snapshot %d): %s",
                         url, snapshot_id, e)
             counts["errored"] += 1
+            _note(url, snapshot_id, "errored", detail=str(e))
             continue
 
         meta = result.metadata
@@ -291,41 +364,122 @@ def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
                         "not persisting", url, meta.section_number,
                         meta.currency, meta.period.isoformat())
             counts["empty_parse"] += 1
+            _note(url, snapshot_id, "empty_parse", meta)
             continue
-        floor_reason = (
-            parse.section4_floor_check(result.observations, meta)
-            or parse.section56_floor_check(result.observations, meta)
-        )
+        floor_reason = parse.release_floor_check(result.observations, meta)
         if floor_reason:
             log.warning("Replay: floor rejected %s (section %d, %s, %s): %s — "
                         "not persisting", url, meta.section_number,
                         meta.currency, meta.period.isoformat(), floor_reason)
             counts["floor_failed"] += 1
+            _note(url, snapshot_id, "floor_failed", meta, detail=floor_reason)
             continue
+        candidates.append((url, snapshot_id, first_fetched_at, result))
 
+    candidates.sort(key=lambda c: (
+        c[3].metadata.section_number, c[3].metadata.currency,
+        c[3].metadata.period, c[3].metadata.is_jan_feb_combined,
+        c[3].metadata.publication_date or date.min, c[2], c[0],
+    ))
+
+    # Values of the page already applied for each release key in this run, so
+    # a second page for the same release can be reported as agreeing or not.
+    applied: dict[tuple, dict[tuple, Any]] = {}
+    for url, snapshot_id, _first_fetched_at, result in candidates:
+        meta = result.metadata
         log.info("Replay: parsed %d observations from %s (section %d, %s, %s)",
                  len(result.observations), url, meta.section_number,
                  meta.currency, meta.period.isoformat())
+        effective_kind = (
+            "preliminary_jan_feb" if meta.is_jan_feb_combined
+            else "preliminary"
+        )
+        key = (meta.section_number, meta.currency, meta.period, effective_kind)
+        values = _observation_values(result.observations)
+        if key not in applied:
+            detail = None
+        elif applied[key] == values:
+            detail = "second page for this release; same figures"
+        else:
+            n_diff = sum(1 for k, v in values.items() if applied[key].get(k) != v)
+            detail = (f"second page for this release; {n_diff} figure(s) differ "
+                      f"from the page applied before it")
+        applied[key] = values
         if dry_run:
             counts["persisted"] += 1  # would-persist under --dry-run
+            _note(url, snapshot_id, "would_persist", meta, detail)
             continue
         run_id = db.start_run(url)
         try:
-            effective_kind = (
-                "preliminary_jan_feb" if meta.is_jan_feb_combined
-                else "preliminary"
-            )
             release_id = db.find_or_create_gacc_release(
                 meta, release_kind=effective_kind)
             db.upsert_observations(run_id, release_id, result.observations)
             db.finish_run(run_id, status="success")
             counts["persisted"] += 1
+            _note(url, snapshot_id, "persisted", meta, detail)
         except Exception as e:
             log.exception("Replay persist failed for %s", url)
             db.finish_run(run_id, status="failed", error_message=str(e))
             counts["errored"] += 1
+            _note(url, snapshot_id, "errored", meta, detail=str(e))
     log.info("Replay summary: %s", counts)
     return counts
+
+
+def format_replay_inventory(outcomes: list[dict[str, Any]]) -> str:
+    """Plain-text inventory of a snapshot replay: for each (section, currency),
+    which months the stored pages cover and which months inside that span are
+    missing, then every page that needs a person's eye (a second page for a
+    release, a floor rejection, an empty parse, an error). This is the count
+    of stored pages by month that sets the window any 'record' can honestly
+    be claimed over."""
+    ok = [o for o in outcomes if o["outcome"] in ("persisted", "would_persist")]
+    lines: list[str] = []
+    groups: dict[tuple, list[dict[str, Any]]] = {}
+    for o in ok:
+        groups.setdefault((o["section"], o["currency"]), []).append(o)
+    for (section, currency), items in sorted(groups.items()):
+        months = sorted({o["period"] for o in items})
+        first, last = months[0], months[-1]
+        expected = []
+        y, m = first.year, first.month
+        while (y, m) <= (last.year, last.month):
+            expected.append(date(y, m, 1))
+            y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        combined_febs = {
+            o["period"] for o in items if o["release_kind"] == "preliminary_jan_feb"
+        }
+        # A combined January-February release sits on February's row and
+        # covers January too, so that January is not a gap.
+        covered = set(months) | {date(p.year, 1, 1) for p in combined_febs}
+        missing = [p for p in expected if p not in covered]
+        lines.append(
+            f"section {section} {currency}: {len(items)} page(s), "
+            f"{len(months)} month(s), {first:%Y-%m} to {last:%Y-%m}"
+            + (f", {len(combined_febs)} combined Jan-Feb" if combined_febs else "")
+        )
+        lines.append(
+            "  missing inside that span: "
+            + (", ".join(f"{p:%Y-%m}" for p in missing) if missing else "none")
+        )
+    attention = [
+        o for o in outcomes
+        if o["outcome"] not in ("persisted", "would_persist") or o["detail"]
+    ]
+    if attention:
+        lines.append("pages needing a look:")
+        for o in sorted(attention, key=lambda o: (
+            o["section"] or 0, o["currency"] or "", o["period"] or date.min, o["url"],
+        )):
+            where = (
+                f"section {o['section']} {o['currency']} {o['period']:%Y-%m}"
+                if o["period"] else "title not understood"
+            )
+            lines.append(
+                f"  {o['outcome']}: {where} — {o['url']}"
+                + (f" — {o['detail']}" if o["detail"] else "")
+            )
+    return "\n".join(lines) if lines else "nothing the parsers recognise"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2338,8 +2492,10 @@ def main() -> None:
         return
 
     if args.gacc_replay_snapshots:
-        counts = replay_gacc_snapshots(dry_run=args.dry_run)
+        outcomes: list[dict[str, Any]] = []
+        counts = replay_gacc_snapshots(dry_run=args.dry_run, outcomes=outcomes)
         print(f"Replay summary: {counts}")
+        print(format_replay_inventory(outcomes))
         return
 
     run_scrape(
