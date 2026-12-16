@@ -812,34 +812,49 @@ def _cn_discovery_note(cn: "gacc_cn.CnDiscoveryOutcome") -> str:
     return ("; " + "; ".join(parts)) if parts else ""
 
 
-# Postgres advisory-lock key serialising GACC index walks. The twice-daily
-# Routine (`--probe-source gacc`) and the drop-day fast poller (`--gacc-poll`)
-# can otherwise overlap and race on the same new release URL (both see it as
-# unprocessed, both fetch and ingest). Arbitrary constant: ASCII "gacc".
-GACC_WALK_LOCK_KEY = 0x67616363
+# Postgres advisory-lock keys serialising each source's probe. The twice-daily
+# Routine (`--probe-source X`) and the release-day fast poller
+# (`--source-poll`) can otherwise overlap and race on the same new release
+# (both see it as missing, both fetch and ingest). The `periodic` key
+# serialises the export cycle the same way: the poller runs it the moment a
+# Eurostat month lands, the Routine runs `--periodic-run` every fire, and two
+# concurrent cycles could both see the period as unpublished. Arbitrary
+# constants: the ASCII of each name.
+SOURCE_LOCK_KEYS: dict[str, int] = {
+    "gacc": 0x67616363,       # "gacc"
+    "eurostat": 0x65757374,   # "eust"
+    "hmrc": 0x686d7263,       # "hmrc"
+    "periodic": 0x70657264,   # "perd"
+}
+GACC_WALK_LOCK_KEY = SOURCE_LOCK_KEYS["gacc"]
 
 
 @contextlib.contextmanager
-def _gacc_walk_lock(*, wait: bool):
-    """Hold the GACC walk lock for the duration of the block. Yields True if
-    held. `wait=True` blocks until the other walk finishes (the Routine: it
-    should still do its walk); `wait=False` yields False at once if another
-    walk holds it (the fast poller: the other walk is doing the job). The
-    lock is session-level and dies with the connection, so a crashed walk
-    can't strand it."""
+def _source_lock(name: str, *, wait: bool):
+    """Hold `name`'s advisory lock for the duration of the block. Yields True
+    if held. `wait=True` blocks until the other holder finishes (the Routine:
+    it should still do its probe); `wait=False` yields False at once if
+    another process holds it (the fast poller: the other probe is doing the
+    job). The lock is session-level and dies with the connection, so a crashed
+    probe can't strand it."""
+    key = SOURCE_LOCK_KEYS[name]
     conn = db._conn()
     try:
         conn.autocommit = True
         with conn.cursor() as cur:
             if wait:
-                cur.execute("SELECT pg_advisory_lock(%s)", (GACC_WALK_LOCK_KEY,))
+                cur.execute("SELECT pg_advisory_lock(%s)", (key,))
                 held = True
             else:
-                cur.execute("SELECT pg_try_advisory_lock(%s)", (GACC_WALK_LOCK_KEY,))
+                cur.execute("SELECT pg_try_advisory_lock(%s)", (key,))
                 held = bool(cur.fetchone()[0])
         yield held
     finally:
         conn.close()
+
+
+def _gacc_walk_lock(*, wait: bool):
+    return _source_lock("gacc", wait=wait)
 
 
 def _gacc_fast_walk_indexes(candidate: date | None, today: date) -> list[str]:
@@ -897,25 +912,29 @@ def probe_source(source: str, today: date | None = None, *,
     outcome (also printed to stdout for the Routine to surface).
 
     GACC only: `fast=True` walks just the live index page(s) (see
-    `_gacc_fast_walk_indexes`) instead of the full archive walk — the drop-day
-    poller's mode. GACC walks are serialised by an advisory lock; with
-    `wait_for_lock=False` a probe that finds another walk running returns a
-    "skipped" line at once and writes no routine_check_log row.
+    `_gacc_fast_walk_indexes`) instead of the full archive walk — the
+    release-day poller's mode (the eurostat / hmrc probes are already a
+    single cheap request). Every source's probe is serialised by its own
+    advisory lock; with `wait_for_lock=False` a probe that finds another
+    one running returns a "skipped" line at once and writes no
+    routine_check_log row.
     """
     import time
 
     today = today or date.today()
     started = time.monotonic()
+    if source not in SOURCE_LOCK_KEYS or source == "periodic":
+        raise ValueError(f"unknown probe source {source!r}")
 
-    if source == "gacc":
-        with _gacc_walk_lock(wait=wait_for_lock) as held:
-            if not held:
-                line = "gacc: skipped — another GACC walk is already running"
-                print(line)
-                return line
+    with _source_lock(source, wait=wait_for_lock) as held:
+        if not held:
+            what = "GACC walk" if source == "gacc" else f"{source} probe"
+            line = f"{source}: skipped — another {what} is already running"
+            print(line)
+            return line
+        if source == "gacc":
             return _probe_gacc(today, started, fast=fast)
-
-    return _probe_period_source(source, today, started)
+        return _probe_period_source(source, today, started)
 
 
 def _probe_gacc(today: date, started: float, *, fast: bool) -> str:
@@ -1123,77 +1142,137 @@ def _probe_period_source(source: str, today: date, started: float) -> str:
     return line
 
 
-def _last_gacc_check() -> tuple[datetime, str] | None:
-    """(checked_at, result) of the most recent GACC probe row, any caller."""
+def _last_check(source: str) -> tuple[datetime, str] | None:
+    """(checked_at, result) of the most recent probe row for `source`, any
+    caller (poller or Routine)."""
     with db.transaction() as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT checked_at, result FROM routine_check_log "
-            "WHERE source = 'gacc' ORDER BY checked_at DESC, id DESC LIMIT 1")
+            "WHERE source = %s ORDER BY checked_at DESC, id DESC LIMIT 1",
+            (source,))
         row = cur.fetchone()
     return (row[0], row[1]) if row else None
 
 
-def gacc_poll(now: datetime | None = None, *, force: bool = False,
-              skip_llm: bool = False) -> str:
-    """One tick of the drop-day fast poller (`--gacc-poll`).
+def _last_gacc_check() -> tuple[datetime, str] | None:
+    return _last_check("gacc")
 
-    Designed to be fired every few minutes by an OS scheduler (launchd), and
-    to cost nothing on the ~27 days a month when nothing is due: it consults
-    `release_calendar.gacc_poll_plan` and, unless the cadence says a check is
-    due (and none — from this poller or the Routine — happened within the
-    interval), it exits without touching the network or writing a row.
 
-    When a check is due it runs the GACC probe in fast mode (live index pages
-    only; the CN Express fallback included), which writes the usual
-    routine_check_log row. On new data it then runs the GACC update track
-    (same as `--gacc-update-run`, publish-ready bundle; it does not upload to
-    the portal) and, after any real check, the idempotent Chat notifier and
-    reporter email, so a new month, a held-back release or a CN-side
-    `published_awaiting_bytes` reaches the Space (and a new month reaches the
-    reporters' group) within minutes instead of at the next Routine fire.
+@dataclasses.dataclass
+class _PollTick:
+    lines: list[str]
+    checked: bool = False      # a probe ran and wrote a routine_check_log row
+    new_data: bool = False
 
-    `force=True` ignores the cadence (but still yields to a running walk)."""
-    now = now or datetime.now(timezone.utc)
-    plan = release_calendar.gacc_poll_plan(now, _latest_release_period("gacc"))
+
+def _poll_tick(source: str, now: datetime, *, force: bool) -> _PollTick:
+    """Gate and (if due) probe one source. No follow-ups — `source_poll`
+    runs those once for the whole tick."""
+    plan = release_calendar.poll_plan(source, now, _latest_release_period(source))
+    prefix = f"{source}-poll"
     if not force:
         if plan.interval is None:
-            line = f"gacc-poll: quiet — {plan.describe()}"
+            line = f"{prefix}: quiet — {plan.describe()}"
             print(line)
-            return line
-        last = _last_gacc_check()
+            return _PollTick([line])
+        last = _last_check(source)
         if last is not None and now - last[0] < plan.interval:
             due = last[0] + plan.interval
-            line = (f"gacc-poll: {plan.mode}, not due until "
+            line = (f"{prefix}: {plan.mode}, not due until "
                     f"{due.astimezone(timezone.utc):%H:%M} UTC — "
                     f"{plan.describe()}")
             print(line)
-            return line
+            return _PollTick([line])
 
-    head = f"gacc-poll: {plan.mode} — {plan.describe()}"
+    head = f"{prefix}: {plan.mode} — {plan.describe()}"
     print(head)
-    before = _last_gacc_check()
-    probe_line = probe_source("gacc", fast=True, wait_for_lock=False)  # prints
-    lines = [head, probe_line]
-    if _last_gacc_check() == before:
-        # Yielded to a walk already in progress: no row was written, and the
-        # other walk (Routine or an overlapping tick) owns the follow-up.
-        return "\n".join(lines)
+    before = _last_check(source)
+    probe_line = probe_source(source, fast=True, wait_for_lock=False)  # prints
+    after = _last_check(source)
+    if after == before:
+        # Yielded to a probe already in progress: no row was written, and the
+        # other probe (Routine or an overlapping tick) owns the follow-up.
+        return _PollTick([head, probe_line])
+    return _PollTick([head, probe_line], checked=True,
+                     new_data=after is not None and after[1] == "new_data")
 
-    last = _last_gacc_check()
-    if last is not None and last[1] == "new_data":
+
+def _poll_periodic_cycle(skip_llm: bool) -> str:
+    """The export cycle `--periodic-run` runs, started the moment the poller
+    ingests a new Eurostat month instead of at the next Routine fire. Same
+    share-denominator top-up first; same idempotency (a no-op if the period
+    is already published), and the same cycle lock the Routine takes, so the
+    two can't both build a briefing for one period. Takes are not generated,
+    and nothing is published — exactly as the Routine."""
+    with _source_lock("periodic", wait=True):
+        try:
+            wa = ensure_world_aggregates_current()
+            if wa["filled"]:
+                log.info("World-aggregates refresh (from poll): %s", wa)
+        except Exception:
+            log.exception("World-aggregates refresh failed (continuing)")
+        result = periodic.run_periodic(force=False, skip_llm=skip_llm)
+    log.info("periodic-run (from poll): %s", result.reason)
+    return result.summary()
+
+
+def source_poll(sources: list[str] | tuple[str, ...] | None = None,
+                now: datetime | None = None, *, force: bool = False,
+                skip_llm: bool = False) -> str:
+    """One tick of the release-day fast poller (`--source-poll`; `--gacc-poll`
+    is the GACC-only form).
+
+    Designed to be fired every few minutes by an OS scheduler (launchd), and
+    to cost nothing away from release days: for each source it consults
+    `release_calendar.poll_plan` and, unless the cadence says a check is due
+    (and none — from this poller or the Routine — happened within the
+    interval), skips it without touching the network or writing a row.
+
+    For a source that is due it runs that source's probe (GACC in fast mode:
+    live index pages only, CN Express included), which writes the usual
+    routine_check_log row. Follow-ups, once per tick:
+      - Eurostat new data → the periodic export cycle (as `--periodic-run`:
+        bundle + portal snapshot without takes; nothing is published).
+      - GACC new data → the GACC update track (as `--gacc-update-run`; does
+        not upload to the portal).
+      - any real check → the idempotent Chat notifier, so a new month, a
+        held-back release or a newly overdue source reaches the Space within
+        minutes instead of at the next Routine fire; and after a GACC check
+        the reporter email (idempotent per GACC month).
+    HMRC new data needs no follow-up of its own: it feeds the next export
+    cycle, as it does from the Routine.
+
+    `force=True` ignores the cadence (but still yields to a running probe)."""
+    now = now or datetime.now(timezone.utc)
+    sources = list(sources or release_calendar.POLL_SOURCES)
+    ticks = {s: _poll_tick(s, now, force=force) for s in sources}
+    lines = [ln for t in ticks.values() for ln in t.lines]
+
+    if ticks.get("eurostat") and ticks["eurostat"].new_data:
+        try:
+            lines.append(_poll_periodic_cycle(skip_llm))
+        except Exception as e:
+            # The ingest already landed and is logged; the next Routine fire's
+            # --periodic-run retries the cycle. Don't let it stop the notifier
+            # from announcing the data.
+            log.exception("Periodic cycle after poll failed")
+            lines.append(f"periodic-run failed: {e}")
+        print(lines[-1])
+
+    if ticks.get("gacc") and ticks["gacc"].new_data:
         try:
             gacc_result = periodic.run_gacc_update(
                 force=False, out_dir=None, skip_llm=skip_llm)
             log.info("gacc-update (from poll): %s", gacc_result.reason)
             lines.append(gacc_result.summary())
-            print(lines[-1])
         except Exception as e:
-            # The ingest already landed and is logged; the next Routine fire's
-            # chained --gacc-update-run retries the update. Don't let it stop
-            # the notifier from announcing the data.
+            # Same reasoning: the Routine's chained --gacc-update-run retries.
             log.exception("GACC update after poll failed")
             lines.append(f"gacc-update failed: {e}")
-            print(lines[-1])
+        print(lines[-1])
+
+    if not any(t.checked for t in ticks.values()):
+        return "\n".join(lines)
 
     try:
         import notify
@@ -1203,18 +1282,26 @@ def gacc_poll(now: datetime | None = None, *, force: bool = False,
         lines.append(f"notify failed: {e}")
     print(lines[-1])
 
-    # Reporter email, so "at ingest" means minutes, not the next Routine fire.
-    # Runs after the GACC update so its findings line can report this run.
-    # Idempotent per GACC month (notification_sends), so calling it on every
-    # real check is a cheap no-op except on the tick that ingests a new month.
-    try:
-        import notify_email
-        lines.append(notify_email.notify_gacc_email().summary())
-    except Exception as e:
-        log.exception("Reporter email after poll failed")
-        lines.append(f"notify-email failed: {e}")
-    print(lines[-1])
+    if ticks.get("gacc") and ticks["gacc"].checked:
+        # Reporter email, so "at ingest" means minutes, not the next Routine
+        # fire. Runs after the GACC update so its findings line can report
+        # this run. Idempotent per GACC month (notification_sends), so calling
+        # it on every real check is a cheap no-op except on the tick that
+        # ingests a new month.
+        try:
+            import notify_email
+            lines.append(notify_email.notify_gacc_email().summary())
+        except Exception as e:
+            log.exception("Reporter email after poll failed")
+            lines.append(f"notify-email failed: {e}")
+        print(lines[-1])
     return "\n".join(lines)
+
+
+def gacc_poll(now: datetime | None = None, *, force: bool = False,
+              skip_llm: bool = False) -> str:
+    """One tick of the poller for GACC alone (`--gacc-poll`)."""
+    return source_poll(["gacc"], now, force=force, skip_llm=skip_llm)
 
 
 def _parse_period(s: str) -> date:
@@ -1637,19 +1724,26 @@ def main() -> None:
         ),
     )
     p.add_argument(
-        "--gacc-poll", action="store_true",
+        "--source-poll", nargs="*", metavar="SOURCE",
+        choices=list(release_calendar.POLL_SOURCES),
         help=(
-            "One tick of the GACC drop-day fast poller, meant to be fired "
-            "every few minutes by launchd (scripts/launchd/). Checks only "
-            "around GACC's expected release date (from the publication "
-            "calendar): every 10 min from the day before through the day "
-            "after, hourly while late, otherwise does nothing — no request, "
-            "no log row. When it does check: fast GACC probe (live index + "
-            "CN Express), then on new data the GACC update track, then "
-            "--notify-chat. --force ignores the cadence; --skip-llm passes "
-            "through to the update. See "
+            "One tick of the release-day fast poller, meant to be fired every "
+            "few minutes by launchd (scripts/launchd/). For each source "
+            "(default: eurostat hmrc gacc) it checks only around that "
+            "source's expected release date (from the publication calendar): "
+            "every 10 min from the day before through the day after, hourly "
+            "while late, otherwise nothing — no request, no log row. When a "
+            "source is checked: its probe (GACC fast: live index + CN "
+            "Express); on new Eurostat data the --periodic-run cycle, on new "
+            "GACC data the GACC update track; then --notify-chat (and, after "
+            "a GACC check, --notify-email). Nothing is published. --force "
+            "ignores the cadence; --skip-llm passes through. See "
             "dev_notes/2026-12-09-gacc-drop-day-polling.md."
         ),
+    )
+    p.add_argument(
+        "--gacc-poll", action="store_true",
+        help="--source-poll for GACC alone (the original, GACC-only form).",
     )
     p.add_argument(
         "--source-status", action="store_true",
@@ -1732,6 +1826,11 @@ def main() -> None:
 
     if args.probe_source:
         probe_source(args.probe_source)
+        return
+
+    if args.source_poll is not None:
+        source_poll(args.source_poll or None, force=args.force,
+                    skip_llm=args.skip_llm)
         return
 
     if args.gacc_poll:
@@ -1951,14 +2050,18 @@ def main() -> None:
                 log.info("World-aggregates refresh: %s", wa)
         except Exception:
             log.exception("World-aggregates refresh failed (continuing)")
-        result = periodic.run_periodic(
-            force=args.force,
-            out_dir=args.export_dir,
-            top_n=args.briefing_top_n,
-            llm_model=args.llm_model,
-            skip_llm=args.skip_llm,
-            generate_takes=args.portal_takes,
-        )
+        # Serialised with the fast poller's cycle (see SOURCE_LOCK_KEYS): if
+        # the poller is mid-cycle for a just-landed Eurostat month, wait for
+        # it and then no-op on the already-published period.
+        with _source_lock("periodic", wait=True):
+            result = periodic.run_periodic(
+                force=args.force,
+                out_dir=args.export_dir,
+                top_n=args.briefing_top_n,
+                llm_model=args.llm_model,
+                skip_llm=args.skip_llm,
+                generate_takes=args.portal_takes,
+            )
         log.info("periodic-run: %s", result.reason)
         # The GACC track piggybacks on the same daily invocation so the
         # Routine needs no new step: a fresh GACC period (or the
