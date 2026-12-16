@@ -332,6 +332,26 @@ def _comparative_facts_arithmetic(d: dict) -> list[str]:
             line += (" No like-for-like month a year earlier: January and February "
                      "were published as one figure that year.")
         out.append(line)
+        roll = (b.get("changes") or {}).get("rolling_12m") or {}
+        if roll.get("value") is not None and roll.get("end"):
+            line = (f"Over the 12 months to {month_words(roll['end'])}: "
+                    f"{cf.fmt_money(roll['value'], ccy)}")
+            if roll.get("prior_value") is not None:
+                line += f"; the 12 months before: {cf.fmt_money(roll['prior_value'], ccy)}"
+                if roll.get("pct") is not None:
+                    line += f", so {signed(roll['pct'])}"
+            out.append(line + ". Summed from the stored first-release months.")
+        if ccy != primary and primary in bases:
+            # The page states its comparisons in the primary currency. The
+            # same comparisons in this one are stored with the finding
+            # (detail.bases); repeating them here doubled every drawer, and a
+            # claim that differs between the two currencies is named below.
+            if b.get("facts"):
+                out.append(
+                    f"The comparisons above were also computed in "
+                    f"{_CURRENCY_WORDS.get(ccy, ccy)} and are stored with the "
+                    "finding.")
+            continue
         for f in b.get("facts") or []:
             ev = "; ".join(
                 f"{month_words(e['period'], e.get('months', 1)) if e.get('months', 1) <= 2 else e['period'][:4]} "

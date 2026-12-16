@@ -41,6 +41,10 @@ log = logging.getLogger(__name__)
 # Rows in the "unusual this month" list. The list says how many lines
 # qualified, so a cap never hides that more exist.
 UNUSUAL_CAP = 6
+# Lines that qualified but are not among the UNUSUAL_CAP shown are listed in
+# a fold, up to this many (production, 24 months to November 2026: between 0
+# and 27 lines qualified in a month, 13 or more in most months of 2026).
+UNUSUAL_REST_CAP = 12
 # Facts listed against one fixed-place row before "more in the drawers".
 FIXED_NOTES_CAP = 3
 # Partner lines named in the drivers sentence (the table carries them all).
@@ -1200,6 +1204,7 @@ def gacc_fixed(facts: dict[str, Fact]) -> list[dict]:
                               "text": short_text(fact),
                               "rarity_months": fact.get("rarity_months", 0),
                               "not_comparable": fact.get("not_comparable") or [],
+                              "missing_months": fact.get("missing_months") or [],
                               "finding_id": f.fid})
         if not any(cells.values()):
             continue
@@ -1215,9 +1220,24 @@ def gacc_fixed(facts: dict[str, Fact]) -> list[dict]:
     return out
 
 
+def _fact_direction(fact: dict) -> int:
+    """+1 for a high, a fastest rate or a run of rises; -1 for a low, a
+    steepest fall or a run of falls; 0 where the fact has no direction."""
+    d = fact.get("direction")
+    if d in ("high", "rise"):
+        return 1
+    if d in ("low", "fall"):
+        return -1
+    return 0
+
+
 def gacc_unusual(facts: dict[str, Fact]) -> dict:
     """Partner lines, outside the fixed places, that did something rare this
-    month, rarest first. States its own null result."""
+    month, rarest first. States its own null result, how the qualifying
+    lines split by direction, and keeps the last place for the rarest line
+    that moved against the others when the list would otherwise point one
+    way only: in a boom month most partners set highs, and the exception is
+    the lead a ranking by rarity alone would bury."""
     cands = []
     for f in facts.values():
         if f.family != "gacc" or not cf.qualifies_as_unusual(f.detail):
@@ -1228,10 +1248,23 @@ def gacc_unusual(facts: dict[str, Fact]) -> dict:
         contribution = ((f.promotion.get("contribution") or {}).get("eur")) or 0.0
         cands.append((f, uf, contribution))
     cands.sort(key=lambda t: (-t[1][0].get("rarity_months", 0), -abs(t[2]), t[0].key))
-    rows = []
-    for f, uf, _c in cands[:UNUSUAL_CAP]:
+
+    shown = cands[:UNUSUAL_CAP]
+    against_key = None
+    if len(cands) > UNUSUAL_CAP:
+        directions = {_fact_direction(uf[0]) for _f, uf, _c in shown}
+        if len(directions) == 1 and 0 not in directions:
+            (way,) = directions
+            other = next((c for c in cands[UNUSUAL_CAP:]
+                          if _fact_direction(c[1][0]) == -way), None)
+            if other is not None:
+                shown = shown[:-1] + [other]
+                against_key = other[0].key
+    shown_keys = {f.key for f, _uf, _c in shown}
+
+    def row(f: Fact, uf: list[dict]) -> dict:
         pct, basis = f.rate()
-        rows.append({
+        return {
             "key": f.key, "subject": f.subject, "name": f.name, "flow": f.flow,
             "value": cf.fmt_money(f.value, f.currency),
             "rate": signed_pct(pct) if pct is not None else None,
@@ -1239,17 +1272,54 @@ def gacc_unusual(facts: dict[str, Fact]) -> dict:
             "text": short_text(uf[0]),
             "more": [short_text(u) for u in uf[1:]],
             "rarity_months": uf[0].get("rarity_months", 0),
+            "direction": _fact_direction(uf[0]),
+            "against_the_others": f.key == against_key,
             "not_comparable": sorted({p for u in uf for p in (u.get("not_comparable") or [])}),
+            "missing_months": sorted({m for u in uf for m in (u.get("missing_months") or [])}),
             "currency": f.currency,
             "finding_id": f.fid,
-        })
+        }
+
+    rows = [row(f, uf) for f, uf, _c in shown]
+    rest_all = [row(f, uf) for f, uf, _c in cands if f.key not in shown_keys]
+    rest = rest_all[:UNUSUAL_REST_CAP]
+    ups = sum(1 for _f, uf, _c in cands if _fact_direction(uf[0]) > 0)
+    downs = sum(1 for _f, uf, _c in cands if _fact_direction(uf[0]) < 0)
+    split = ""
+    if len(cands) > 1:
+        # Every fact that qualifies has a direction: a high or low in value
+        # or in growth rate, or the first move one way after a run the other.
+        up_words = ("a high in value or growth rate, or a first rise after a "
+                    "long run of falls")
+        down_words = ("a low in value or growth rate, or a first fall after a "
+                      "long run of rises")
+        n = len(cands)
+        if ups and downs:
+            split = (f"Of the {n} lines that qualified, {ups} "
+                     f"{'points' if ups == 1 else 'point'} up ({up_words}) and "
+                     f"{downs} {'points' if downs == 1 else 'point'} down "
+                     f"({down_words}).")
+        elif ups:
+            split = (f"All {n} lines that qualified point up ({up_words}). "
+                     "None points down.")
+        elif downs:
+            split = (f"All {n} lines that qualified point down ({down_words}). "
+                     "None points up.")
     floor = cf.fmt_money(cf.VALUE_FLOOR_EUR_12M, "EUR", trim=True)
+    rule = (f"Lines for partners with at least {floor} of trade with China in "
+            f"12 months (exports plus imports, so a small flow can appear for "
+            f"a large partner), whose month or growth rate is the highest or lowest for at "
+            f"least {cf.NOTABLE_SPAN_MONTHS} months, or which broke a run of "
+            f"at least {cf.NOTABLE_BREAK_AFTER}. Rarest first; where the "
+            "rarity is equal, the larger change in money first.")
+    if against_key:
+        rule += (" The last place is kept for the rarest line that moved "
+                 "against the others.")
     return {
         "rows": rows, "qualified": len(cands), "shown": len(rows),
-        "rule": (f"Partner lines with at least {floor} of trade in 12 months "
-                 f"whose month or growth rate is the highest or lowest for at "
-                 f"least {cf.NOTABLE_SPAN_MONTHS} months, or which broke a run of "
-                 f"at least {cf.NOTABLE_BREAK_AFTER}. Rarest first."),
+        "rest": rest, "rest_unlisted": len(rest_all) - len(rest),
+        "split": split,
+        "rule": rule,
         "null": (None if cands else
                  "No partner line above the value floor set a two-year high or "
                  "low or broke a long run this month."),

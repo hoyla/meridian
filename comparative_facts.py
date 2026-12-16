@@ -500,12 +500,20 @@ class _Calc:
                 "prior_how": how, "prior_obs_ids": sorted(set(prior_ids))}
 
     def _choose_rate_basis(self) -> str:
-        """'printed' only when every point up to the anchor carries the
-        source's printed rate; one missing month and the whole comparison
-        falls back to rates computed from the stored figures."""
+        """'printed' only when every published point up to the anchor carries
+        the source's printed rate; one missing month and the whole comparison
+        falls back to rates computed from the stored figures.
+
+        A derived January (cumulative minus February) is not a published
+        point and has no printed rate, so it does not count against the
+        printed basis: it simply has no rate there, as it has none on the
+        computed basis either (its year-earlier January sits inside a
+        combined figure). Without this exception one derived January, which
+        2026 has, would rule out GACC's printed rates for every later month."""
         if self.s.kind != "flow":
             return "computed"
-        if all(p.printed_yoy is not None for p in self.upto):
+        published = [p for p in self.upto if not p.derived]
+        if published and all(p.printed_yoy is not None for p in published):
             return "printed"
         return "computed"
 
@@ -669,6 +677,15 @@ class _Calc:
             m = month_add(m, 1)
         return out
 
+    def _month_words(self, period: date) -> str:
+        """A month named in a claim. A derived January is marked, because
+        the source never published it: 'January 2026 (derived: the two-month
+        total minus February)'."""
+        p = self.s.by_period.get(period)
+        if p is not None and p.derived:
+            return f"{fmt_month(period)} (derived: the two-month total minus February)"
+        return fmt_month(period)
+
     def _extreme_words(self, direction: str) -> str:
         if self.s.kind == "balance":
             noun = self.noun_for(self.a.value)
@@ -738,7 +755,7 @@ class _Calc:
                 core = text
                 if runner is not None:
                     label = "high" if direction == "high" else "low"
-                    runner_month = fmt_month(date.fromisoformat(runner["period"]))
+                    runner_month = self._month_words(date.fromisoformat(runner["period"]))
                     if runner["value"]:
                         margin = abs(a.value - runner["value"]) / abs(runner["value"])
                     narrow = margin is not None and margin < NARROW_RECORD_MARGIN
@@ -774,7 +791,7 @@ class _Calc:
                         f"{stop.period.year} figure (a monthly average of {self.describe(stop.cmp)})"
                     )
                 else:
-                    text = f"the {words} since {fmt_month(stop.period)} ({self.describe(stop.value)})"
+                    text = f"the {words} since {self._month_words(stop.period)} ({self.describe(stop.value)})"
                 core = text
                 evidence.append(_evidence(stop.period, stop.value, stop.obs_ids,
                                           "last_beaten_by", months=stop.months))

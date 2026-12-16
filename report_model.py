@@ -42,7 +42,13 @@ ChartType = Literal[
     "bignumber", "bignumber_delta", "sparkline", "donut", "line", "bar"
 ]
 
-SCHEMA_VERSION = "0.4.2"  # 0.4.2: headline items are per commodity — optional `counterpart` + `net` metrics, 2 provenance ids
+SCHEMA_VERSION = "0.5.0"  # 0.5.0: + Report.brief / .preview and GaccPage.brief / .ranked / .preview
+                          #        (the release in five lines, fixed places and rarity ranking, the
+                          #        release preview; all read from comparative_facts findings).
+                          #        GaccPage.currency_basis gains `cards_basis`; Indicator.delta may
+                          #        carry `label`; since_last rows may carry `fixed` and `money_display`.
+                          #        Every new field is optional: None keeps a page in its previous form.
+                          # 0.4.2: headline items are per commodity — optional `counterpart` + `net` metrics, 2 provenance ids
                           #        (implied average value per unit, CNY; not a price)
                           # 0.4.0: GaccPage.europe → .by_country (all partners, grouped);
                           # region charts move to the world section; the Full
@@ -101,7 +107,10 @@ class Indicator:
     # becomes the description line beneath the figure. Falls back to `label`.
     kicker: Optional[str] = None
     chart: ChartType = "bignumber"
-    delta: Optional[dict] = None  # {value, direction, formatted}
+    # {value, direction, formatted, label?}. `label` names the rate's basis
+    # (currency, printed or computed) and renders beside it: a card that
+    # shows two growth rates must label both (0.5.0).
+    delta: Optional[dict] = None
     # A muted sub-line under the figure: scope disclosure / comparator (e.g. the
     # CN+HK+MO envelope note + the China-only counterpart). Optional.
     note: Optional[str] = None
@@ -307,7 +316,30 @@ class GaccPage:
     # None when any basis is unavailable (the note then omits itself rather
     # than showing a partial comparison, which would mislead more than no
     # note at all).
+    # From 0.5.0 the dict may carry `cards_basis: "published"`: the cards
+    # then lead with GACC's published dollar figures and the note states the
+    # conversion path instead of "all percentages are in euros"
+    # (release_brief.gacc_conversion_note).
     currency_basis: Optional[dict] = None
+    # --- 0.5.0: read from comparative_facts findings (release_brief) -------
+    # All three are None until the world export line has facts for the
+    # month; the page then keeps its previous form (euro-basis cards, the
+    # single standout, the unranked since-last table).
+    # The release in five lines: {title, kicker, lines: [{key, label, text,
+    # basis, finding_ids}], wording: [{say, not, why}], caution}. Computed
+    # sentences with no model in the path; each line cites its findings.
+    brief: Optional[dict] = None
+    # What stands out: {fixed: [...world, EU, UK, US rows...], unusual:
+    # {rows, qualified, shown, rest, rest_unlisted, split, rule, null},
+    # drivers: {...exports split...}, drivers_import: {...}, combined_note}.
+    # Fixed places always appear; other lines are ranked by rarity above a
+    # value floor (`rows` in full, `rest` in a fold, `split` saying how the
+    # qualifying lines divide by direction); drivers are ranked by money.
+    ranked: Optional[dict] = None
+    # Before the next release: {period, period_label, shape, expected,
+    # lines: [{label, latest, thresholds}], distortions, caution}.
+    # Thresholds, not forecasts.
+    preview: Optional[dict] = None
 
 
 @dataclass
@@ -347,6 +379,12 @@ class Report:
     # "Data to X": with two tracks the claim descends to the tab where it is
     # true (design doc § masthead).
     source_vintages: dict = field(default_factory=dict)
+    # 0.5.0: the Full briefing's month in five lines and its release preview
+    # (same shapes as GaccPage.brief / .preview), from the comparative_facts
+    # findings for Eurostat's and HMRC's China-only lines. None until those
+    # findings exist; the tab then opens with its cards as before.
+    brief: Optional[dict] = None
+    preview: Optional[dict] = None
 
 
 # --------------------------------------------------------------------------

@@ -181,6 +181,23 @@ def test_a_narrow_record_keeps_the_usual_precision_when_that_already_differs():
     assert f["text"].endswith("by a narrow margin: $289.0bn against $288.0bn in October 2026")
 
 
+def test_a_derived_january_named_in_a_claim_is_marked_as_derived():
+    """Production, June 2026: 'the previous high was a surplus of $122.6bn in
+    January 2026', a month GACC never published on its own."""
+    values = [20e9] * 31 + [40e9, 25e9, 25e9, 25e9, 25e9, 45e9]     # Jan 2026 = 40
+    pts = _monthly(date(2023, 6, 1), values)
+    jan = date(2026, 1, 1)
+    pts = [Point(p.period, p.value, derived=(p.period == jan)) for p in pts]
+    b = compute_basis(Series(pts), date(2026, 6, 1), W_FLOW)
+    (f,) = _facts(b, "extreme", direction="high")
+    assert f["text"].endswith("the previous high was $40.0bn in January 2026 "
+                              "(derived: the two-month total minus February)")
+    # ... and when it is the month last beaten by.
+    b = compute_basis(Series([p for p in pts if p.period <= date(2026, 5, 1)]),
+                      date(2026, 5, 1), W_FLOW)
+    assert not _facts(b, "extreme", direction="high")       # 25 after 40: span under 12 months
+
+
 def test_a_clear_record_is_not_called_narrow():
     values = [20e9] * 40 + [30e9, 34.83e9]
     b = compute_basis(Series(_monthly(date(2023, 6, 1), values)), date(2026, 11, 1), W_FLOW)
@@ -424,6 +441,22 @@ def test_printed_rates_are_used_only_when_every_month_has_one():
     # Both anchor rates are still stored side by side.
     assert b["changes"]["yoy"]["printed_pct"] == 0.05
     assert b["changes"]["yoy"]["pct"] == pytest.approx((139 - 127) / 127)
+
+
+def test_a_derived_january_does_not_rule_out_the_printed_basis():
+    """2026: GACC published February on its own, so January is recovered as
+    the cumulative minus February. It is not a published figure and has no
+    printed rate. Every published month has one, so comparisons stay on
+    GACC's printed rates, and the derived month simply has no rate."""
+    pts = [Point(month_add(date(2023, 1, 1), i), 100.0 + i, printed_yoy=0.05)
+           for i in range(40)]
+    pts[36] = Point(pts[36].period, pts[36].value, derived=True)     # January 2026
+    assert pts[36].period == date(2026, 1, 1)
+    b = compute_basis(Series(pts), pts[-1].period, W_FLOW)
+    assert b["rate_basis"] == "printed"
+    # A published month without a printed rate still forces the fallback.
+    pts[20] = Point(pts[20].period, pts[20].value)
+    assert compute_basis(Series(pts), pts[-1].period, W_FLOW)["rate_basis"] == "computed"
 
 
 def test_fastest_growth_since_on_printed_rates():
