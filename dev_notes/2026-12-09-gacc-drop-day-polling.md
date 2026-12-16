@@ -1,5 +1,15 @@
 # GACC drop-day polling
 
+> **2026-12-16 addendum — now all three sources.** The poller shipped
+> GACC-only, but nothing about the problem was GACC-specific: Eurostat's
+> October 2026 month was due on 16 Dec and the only things watching it were
+> the 08:10 and 12:10 Routine fires, so a release after 12:10 would have
+> waited ~20 hours. Every probe is cheap (Eurostat a HEAD request, HMRC one
+> OData query that returns zero rows until the month is out), so the same
+> cadence now applies per source — see "All sources" at the end. Command:
+> `--source-poll` (`--gacc-poll` remains as the GACC-only form); launchd
+> label `com.meridian.source-poll`.
+
 *Written 2026-12-09, after the November 2026 GACC figures (published
 8 Dec 2026, on the official schedule) were picked up by other outlets the
 same day while Meridian's GACC update went out on 9 Dec.*
@@ -101,3 +111,49 @@ scripts/launchd/install_gacc_poll.sh
 python scrape.py --gacc-poll                   # one manual tick: should print "gacc-poll: quiet — candidate 2026-12, expected 2027-01-13 (estimated) …"
 tail -f logs/gacc-poll.log
 ```
+
+## All sources (2026-12-16)
+
+`release_calendar.poll_plan(source, now, latest)` is the general form of
+`gacc_poll_plan` (which remains as a wrapper). One policy for every source —
+the same lead / trail / 10-minute / hourly / 30-day numbers as above — read in
+the publisher's own time zone, because the scheduled dates are local dates:
+
+| Source | Time zone | Publishes | Probe cost per check |
+|---|---|---|---|
+| Eurostat | Brussels | 11:00 CET on the G.3 calendar date | HEAD on the bulk file (the 7z is only downloaded once it exists) |
+| HMRC | London | 09:30 UK on the uktradeinfo date | one OData query (zero rows until published) |
+| GACC | Beijing | CN ~09:30–10:30, EN hours to a day later | live EN index + CN Express index |
+
+`scrape.py --source-poll [SOURCE …]` (default: all) gates each source
+independently against its own last `routine_check_log` row, then runs the
+follow-ups once per tick:
+
+- **Eurostat new data → the export cycle** (`--periodic-run`'s path: world
+  aggregates top-up, then `periodic.run_periodic`; lead framing runs as it
+  does from the Routine; **no takes, nothing published**). The bundle is
+  ready within minutes of the bulk file landing instead of at the next
+  Routine fire.
+- **GACC new data → the GACC update track**, as before.
+- **HMRC new data → nothing extra**: it feeds the next export cycle, as it
+  does from the Routine.
+- **Any real check → `notify_new_data()`** once (not once per source), and
+  after a GACC check the reporter email (GACC-only by design).
+
+**Locks.** Each source's probe now takes its own advisory lock (GACC's key is
+unchanged), with the same wait (Routine) / try (poller) split. A fourth
+`periodic` lock serialises the export cycle: the Routine's `--periodic-run`
+waits for a poller-started cycle and then no-ops on the already-published
+period, so two briefings can't be built for one month.
+
+**What the Routine sees.** When the poller has already ingested a month and
+built the bundle, the next Routine fire reads it as a no-op ("data_period …
+already published"). The Chat Space alert, which carries the bundle, is the
+signal that it happened.
+
+**Migration.** The old `scripts/launchd/gacc_poll.sh` is now a shim that
+runs `source_poll.sh`, so an agent installed under the old label polls all
+three sources as soon as the checkout has this change. Re-run
+`scripts/launchd/install_source_poll.sh` to move to the new label (it boots
+out and removes `com.meridian.gacc-poll`); logs move to
+`logs/source-poll.log`.
