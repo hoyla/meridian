@@ -293,6 +293,28 @@ def _arithmetic(subkind: str, detail: dict | None) -> list[str]:
 
 
 _CURRENCY_WORDS = {"USD": "dollars", "CNY": "yuan", "EUR": "euros", "GBP": "sterling"}
+_CURRENCY_ADJ = {"USD": "dollar", "CNY": "yuan", "EUR": "euro", "GBP": "sterling"}
+
+
+# What a cross-check between GACC's two tables covers, in words.
+_CHECK_SPAN_WORDS = {
+    "monthly": "the month",
+    "ytd": "the year to date",
+    "cumulative_jan_feb": "January and February together",
+}
+
+# A kind of claim, in words, for the sentence that says where GACC's dollar
+# and yuan tables support different ones.
+_CLAIM_WORDS = {
+    ("extreme", "high"): "a high in the monthly figure",
+    ("extreme", "low"): "a low in the monthly figure",
+    ("rate_extreme", "high"): "a high in the growth rate",
+    ("rate_extreme", "low"): "a low in the growth rate",
+    ("same_month_extreme", "high"): "a high for the calendar month",
+    ("same_month_extreme", "low"): "a low for the calendar month",
+    ("streak", "run"): "a run of rises or falls",
+    ("streak", "break"): "the end of a run of rises or falls",
+}
 
 
 def _comparative_facts_arithmetic(d: dict) -> list[str]:
@@ -364,24 +386,59 @@ def _comparative_facts_arithmetic(d: dict) -> list[str]:
         if win:
             out.append(win)
     diffs = d.get("cross_currency") or []
-    if diffs:
+    if diffs and primary in bases:
+        # Named in words and by currency: a month can be a high in dollars
+        # and a low in yuan, and a reporter has to see which is which.
+        others = [c for c in order if c != primary]
+        other = others[0] if others else None
+        p_words = _CURRENCY_WORDS.get(primary, primary)
+        o_words = _CURRENCY_WORDS.get(other, other)
+        only_p, only_o, both = [], [], []
+        for df in diffs:
+            words = _CLAIM_WORDS.get(tuple(df.get("claim") or ()),
+                                     " ".join(str(x) for x in df.get("claim") or ()))
+            in_p, in_o = df.get(primary) is not None, df.get(other) is not None
+            (both if in_p and in_o else only_p if in_p else only_o).append(words)
+        parts = []
+        if only_p:
+            parts.append(f"In {p_words} but not in {o_words}: {', '.join(only_p)}.")
+        if only_o:
+            parts.append(f"In {o_words} but not in {p_words}: {', '.join(only_o)}.")
+        if both:
+            parts.append("In both, but reaching back to a different month or "
+                         f"running for a different length: {', '.join(both)}.")
         out.append(
-            "The dollar and yuan tables do not support identical claims this month ("
-            + "; ".join("/".join(str(x) for x in df["claim"]) for df in diffs)
-            + "): the difference is the exchange rate, and each claim above names its currency."
+            f"GACC's {_CURRENCY_ADJ.get(primary, primary)} and "
+            f"{_CURRENCY_ADJ.get(other, other)} tables do not support the same "
+            "claims this month. " + " ".join(parts)
+            + f" The difference is the exchange rate. The claims listed above are "
+            f"the ones in {p_words}; those in {o_words} are stored with the finding."
         )
     check = d.get("printed_check") or {}
     for ccy, kinds in sorted(check.items()):
         for kind, chk in sorted(kinds.items()):
-            a = chk.get("partner_table_value", chk.get("computed_value"))
-            if a is None or chk.get("headline_table_value") is None:
+            head = chk.get("headline_table_value")
+            if head is None:
                 continue
-            out.append(
-                f"GACC's headline table and partner table "
-                f"{'agree' if chk.get('agree') else 'DISAGREE'} for this figure "
-                f"({cf.fmt_money(chk['headline_table_value'], ccy)} and "
-                f"{cf.fmt_money(a, ccy)}, {kind.replace('_', ' ')})."
-            )
+            span = _CHECK_SPAN_WORDS.get(kind, kind.replace("_", " "))
+            verdict = ("they agree" if chk.get("agree")
+                       else "they DISAGREE beyond rounding")
+            if chk.get("partner_table_value") is not None:
+                out.append(
+                    f"Cross-check: GACC's headline table gives "
+                    f"{cf.fmt_money(head, ccy)} for {span} and its by-country "
+                    f"table {cf.fmt_money(chk['partner_table_value'], ccy)}: "
+                    f"{verdict}.")
+            elif chk.get("computed_value") is not None:
+                # World balance only: GACC prints it, and it is also exports
+                # minus imports. Positive is a surplus in China's figures.
+                def bal(v: float) -> str:
+                    return (f"a {'surplus' if v >= 0 else 'deficit'} of "
+                            f"{cf.fmt_money(v, ccy)}")
+                out.append(
+                    f"Cross-check: GACC's headline table prints {bal(head)} for "
+                    f"{span}; exports minus imports give "
+                    f"{bal(chk['computed_value'])}: {verdict}.")
     eur = d.get("eur") or {}
     paths = []
     if (eur.get("via_cny") or {}).get("value") is not None:
@@ -395,8 +452,10 @@ def _comparative_facts_arithmetic(d: dict) -> list[str]:
         out.append(f"Euro context: {cf.fmt_money(eur['stored']['value'], 'EUR')}, "
                    "as converted from sterling when the month was ingested.")
     if d.get("withheld_bases"):
-        out.append("Withheld in " + ", ".join(d["withheld_bases"]) + ": GACC's two "
-                   "tables disagree about this month beyond rounding.")
+        out.append("Nothing is claimed in "
+                   + " or ".join(_CURRENCY_WORDS.get(c, c) for c in d["withheld_bases"])
+                   + " for this month: GACC's headline table and its by-country "
+                   "table disagree beyond rounding, so neither is preferred.")
     if out:
         out.append("First-release figures throughout: each month as stored when it "
                    "was first published, without the source's later revisions.")

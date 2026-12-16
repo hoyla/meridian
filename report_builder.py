@@ -3106,11 +3106,19 @@ def _gacc_llm_facts(page: GaccPage, rows: list[_GaccRow], period: date,
         add("standout_pct", signed,
             st.provenance.finding_ids[0] if st.provenance.finding_ids else None)
     swings = since_last if since_last is not None else (page.since_last or {})
-    for i, s in enumerate(swings.get("rows", [])[:3]):
+    # An entrepot row keeps its place in the tables, but a swing in routing
+    # is not offered to the model as a lead: the review of 15 December 2026
+    # found the page promoting Hong Kong. The next swings take its place.
+    entrepot = {r.label for r in rows
+                if r.iso2 in comparative_facts.ENTREPOT_ISO2}
+    world = {r.label for r in rows if r.kind == "world"}
+    fed = [s for s in swings.get("rows", []) if s["label"] not in entrepot][:3]
+    for i, s in enumerate(fed):
         flow_phrase = ("exports to" if s["flow"] == "export"
                        else "imports from")
+        partner = "the world" if s["label"] in world else s["label"]
         lines.append(
-            f"Swing since last month: China’s {flow_phrase} {s['label']} "
+            f"Swing since last month: China’s {flow_phrase} {partner} "
             f"was {s['prev_yoy'] * 100:+.1f}%, now {s['cur_yoy'] * 100:+.1f}% "
             f"({s['basis']})")
         add(f"swing{i}_prev", s["prev_yoy"], s.get("finding_id"))

@@ -215,6 +215,97 @@ def test_a_margin_too_small_to_print_is_given_as_a_percentage():
                               "in October 2026")
 
 
+def test_a_flat_series_sets_no_record():
+    """Every month equals every other, so nothing beats the anchor and a scan
+    for 'the highest since' never stops. That is not a record: the level was
+    reached last month."""
+    b = compute_basis(Series(_monthly(date(2023, 1, 1), [15e9] * 47)),
+                      date(2026, 11, 1), W_FLOW)
+    assert _facts(b, "extreme") == []
+    assert _facts(b, "rate_extreme") == []
+    assert _facts(b, "same_month_extreme") == []
+    zeros = compute_basis(Series(_monthly(date(2023, 1, 1), [0.0] * 47)),
+                          date(2026, 11, 1), W_FLOW)
+    assert _facts(zeros, "extreme") == []
+
+
+def test_matching_an_old_high_is_a_joint_record_not_a_new_one():
+    values = [50e9] * 5 + [90e9] + [60e9] * 40 + [90e9]
+    start = date(2023, 1, 1)
+    b = compute_basis(Series(_monthly(start, values)), month_add(start, 46), W_FLOW)
+    (f,) = _facts(b, "extreme", direction="high")
+    assert f["window_record"] is True and f["tied"] is True
+    assert f["text"] == ("equal to the highest monthly figure in first-release data "
+                         "held since January 2023 (matching June 2023)")
+    assert f["text_core"] == f["text"]
+    assert f["narrow"] is False and "narrow" not in f["text"]
+    # Rare because the level was last reached 41 months earlier, not because
+    # the window is 47 months long.
+    assert f["rarity_months"] == 41 and f["months_span"] == 47
+    assert f["notable"] is True
+    assert {e["role"] for e in f["evidence"]} == {"anchor", "equals"}
+
+
+def test_the_same_level_a_few_months_ago_is_not_rare_however_old_the_last_higher_month():
+    values = [95e9] + [60e9] * 40 + [90e9, 70e9, 90e9]
+    start = date(2023, 1, 1)
+    b = compute_basis(Series(_monthly(start, values)), month_add(start, 43), W_FLOW)
+    # 'The highest since January 2023; matching September 2026' is true and
+    # says nothing: two months ago is not rare.
+    assert _facts(b, "extreme", direction="high") == []
+
+
+def test_a_tie_shortens_the_rarity_of_a_since_claim():
+    values = [95e9] + [60e9] * 3 + [90e9] + [60e9] * 38 + [90e9]
+    start = date(2023, 1, 1)
+    b = compute_basis(Series(_monthly(start, values)), month_add(start, 43), W_FLOW)
+    (f,) = _facts(b, "extreme", direction="high")
+    assert f["text"].startswith("the highest monthly figure since January 2023 ($95.0bn)")
+    assert f["text"].endswith("; matching May 2023")
+    assert f["months_span"] == 43 and f["rarity_months"] == 39 and f["tied"] is True
+
+
+def test_equal_printed_rates_are_a_joint_fastest_not_a_new_one():
+    """GACC prints rates to one decimal place, so equal rates are ordinary."""
+    start = date(2023, 1, 1)
+    values = [100e9 + i * 1e9 for i in range(47)]
+    rates = {month_add(start, i): 0.05 for i in range(47)}
+    rates[month_add(start, 14)] = 0.302
+    rates[month_add(start, 46)] = 0.302
+    pts = [Point(p.period, p.value, obs_ids=p.obs_ids, printed_yoy=rates[p.period])
+           for p in _monthly(start, values)]
+    b = compute_basis(Series(pts), month_add(start, 46), W_FLOW)
+    (f,) = _facts(b, "rate_extreme", direction="high")
+    assert f["tied"] is True and f["rarity_months"] == 32
+    assert f["text"] == ("equal to the fastest year-on-year growth in rates held since "
+                         "January 2023 (on the source's printed rates), matching March 2024")
+    # The same rate a month earlier would not be stored at all.
+    rates[month_add(start, 45)] = 0.302
+    pts = [Point(p.period, p.value, obs_ids=p.obs_ids, printed_yoy=rates[p.period])
+           for p in _monthly(start, values)]
+    b = compute_basis(Series(pts), month_add(start, 46), W_FLOW)
+    assert _facts(b, "rate_extreme", direction="high") == []
+
+
+def test_the_same_calendar_month_at_the_same_level_is_not_a_record():
+    """Six Novembers at one level: 'the highest November in data held' would
+    be true of every one of them."""
+    start = date(2020, 1, 1)
+    flat = [10e9 + (i % 12) * 1e9 for i in range(83)]          # each month repeats yearly
+    b = compute_basis(Series(_monthly(start, flat)), date(2026, 11, 1), W_FLOW)
+    assert _facts(b, "same_month_extreme") == []
+    # Matching a November of four years earlier is a joint record, and says so.
+    values = list(flat)
+    for year, v in ((2020, 9e9), (2021, 9e9), (2022, 30e9), (2023, 9e9), (2024, 9e9),
+                    (2025, 9e9), (2026, 30e9)):
+        values[(year - 2020) * 12 + 10] = v
+    b = compute_basis(Series(_monthly(start, values)), date(2026, 11, 1), W_FLOW)
+    (f,) = _facts(b, "same_month_extreme", direction="high")
+    assert f["tied"] is True
+    assert f["text"] == ("equal to the highest November in first-release data held "
+                         "since January 2020 (7 years compared, matching 2022)")
+
+
 def test_balance_extremes_are_worded_by_sign():
     values = [10] * 36 + [30]
     b = compute_basis(Series(_monthly(date(2023, 1, 1), values), kind="balance"),
@@ -736,3 +827,166 @@ def test_every_fact_carries_text_evidence_and_a_notable_flag():
         assert f["text"] and isinstance(f["notable"], bool)
         assert f["evidence"] and all("obs_ids" in e and "period" in e for e in f["evidence"])
         assert "rarity_months" in f
+
+
+# ---------------------------------------------------------------------------
+# Bounds and edges found while testing the pages
+# ---------------------------------------------------------------------------
+
+
+def test_a_combined_figure_too_small_to_hide_a_higher_month_is_no_obstacle_to_a_high():
+    """Jan-Feb 2025 combined = 70. A flow cannot be negative, so neither
+    month alone was above 70, and an anchor of 80 beats both without knowing
+    the split. The block is not reported as incomparable."""
+    s, anchor = _with_block(70.0, 80.0)
+    (f,) = _facts(compute_basis(s, anchor, W_FLOW), "extreme", direction="high")
+    assert f["window_record"] is True and f["not_comparable"] == []
+    assert "cannot be compared month by month" not in f["text"]
+
+
+def test_that_bound_does_not_hold_for_a_balance_or_for_a_low():
+    # A balance can be negative: 70 together could be +90 and -20.
+    pts = list(_with_block(70.0, 80.0)[0].points)
+    b = compute_basis(Series(pts, kind="balance"), date(2027, 2, 1), W_BAL)
+    (f,) = _facts(b, "extreme", direction="high")
+    assert f["not_comparable"] == ["2025-02-01"]
+    assert "cannot be compared month by month" in f["text"]
+    # A low: 120 together could be 110 and 10, below an anchor of 20.
+    s, anchor = _with_block(120.0, 20.0)
+    (f,) = _facts(compute_basis(s, anchor, W_FLOW), "extreme", direction="low")
+    assert f["not_comparable"] == ["2025-02-01"]
+
+
+def test_the_twelve_month_figure_sums_calendar_months_and_needs_all_twelve():
+    pts = _monthly(date(2023, 1, 1), [10] * 12 + [12] * 12 + [15] * 12)
+    roll = compute_basis(Series(pts), date(2025, 12, 1), W_FLOW)["changes"]["rolling_12m"]
+    assert (roll["start"], roll["end"]) == ("2025-01-01", "2025-12-01")
+    assert (roll["value"], roll["prior_value"]) == (180.0, 144.0)
+    assert roll["abs"] == 36.0 and roll["pct"] == pytest.approx(0.25)
+    assert roll["how"] == "sum_of_months"
+    # Twelve months held but not the twelve before: a level and no rate.
+    roll = compute_basis(Series(pts), date(2023, 12, 1), W_FLOW)["changes"]["rolling_12m"]
+    assert roll["value"] == 120.0 and roll["prior_value"] is None and roll["pct"] is None
+    # Fewer than twelve months held: no figure at all, not a part-year sum.
+    assert compute_basis(Series(pts), date(2023, 6, 1), W_FLOW)["changes"]["rolling_12m"] is None
+    # A month missing inside the window: the same.
+    gap = [p for p in pts if p.period != date(2025, 3, 1)]
+    assert compute_basis(Series(gap), date(2025, 12, 1), W_FLOW)["changes"]["rolling_12m"] is None
+    # A month missing in the twelve before: the level stands, the rate does not.
+    gap = [p for p in pts if p.period != date(2024, 3, 1)]
+    roll = compute_basis(Series(gap), date(2025, 12, 1), W_FLOW)["changes"]["rolling_12m"]
+    assert roll["value"] == 180.0 and roll["pct"] is None
+
+
+def test_a_twelve_month_window_can_hold_a_combined_figure_but_not_half_of_one():
+    pts = _monthly(date(2023, 1, 1), [10] * 12)
+    pts.append(Point(date(2024, 2, 1), 24.0, months=2))
+    pts += _monthly(date(2024, 3, 1), [12] * 10)
+    pts.append(Point(date(2025, 2, 1), 30.0, months=2))
+    pts += _monthly(date(2025, 3, 1), [15] * 10 + [16])       # to January 2026
+    s = Series(pts)
+    # The calendar year holds the whole of January-February 2025.
+    roll = compute_basis(s, date(2025, 12, 1), W_FLOW)["changes"]["rolling_12m"]
+    assert (roll["value"], roll["prior_value"]) == (180.0, 144.0)
+    # So does the year to February 2025, which ends on the combined figure.
+    roll = compute_basis(s, date(2025, 2, 1), W_FLOW)["changes"]["rolling_12m"]
+    assert (roll["start"], roll["value"], roll["prior_value"]) == ("2024-03-01", 150.0, 124.0)
+    # February 2025 to January 2026 would need February 2025 alone, which
+    # GACC never published: no figure, not one with January 2025 inside it.
+    assert compute_basis(s, date(2026, 1, 1), W_FLOW)["changes"]["rolling_12m"] is None
+
+
+def test_no_twelve_month_rate_across_a_change_of_sign():
+    pts = _monthly(date(2023, 1, 1), [-1] * 12 + [2] * 12)
+    roll = compute_basis(Series(pts, kind="balance"), date(2024, 12, 1),
+                         W_BAL)["changes"]["rolling_12m"]
+    assert (roll["value"], roll["prior_value"], roll["abs"]) == (24.0, -12.0, 36.0)
+    assert roll["pct"] is None
+
+
+def _year_so_far(months_2026: int, monthly_2026: float, *, last_two_of_2025=(90.0, 250.0),
+                 sign: float = 1.0) -> dict:
+    """2024 is the record year (12 x 100 = 1,200). 2025 ran below it and
+    ended strongly or weakly as given. 2026 runs at `monthly_2026`."""
+    values = ([100.0] * 12 + [80.0] * 10 + list(last_two_of_2025)
+              + [monthly_2026] * months_2026)
+    pts = _monthly(date(2024, 1, 1), [sign * v for v in values])
+    s = Series(pts, kind="balance" if sign < 0 else "flow")
+    b = compute_basis(s, date(2026, months_2026, 1), W_BAL if sign < 0 else W_FLOW)
+    (f,) = _facts(b, "running_total")
+    return f
+
+
+@pytest.mark.parametrize("months, monthly, last_two, notable, reason", [
+    # 92% of the record with one month left: close enough on its own.
+    (11, 100.0, (90.0, 250.0), True, "share_of_record"),
+    # 83% with two months left, and the same two months of 2025 added 340
+    # against the 200 needed: nearer a record than the share suggests.
+    (10, 100.0, (90.0, 250.0), True, "last_years_remaining_months"),
+    (9, 100.0, (90.0, 250.0), True, "last_years_remaining_months"),
+    # The same arithmetic with four or more months left says little more
+    # than "last year was big", so it promotes nothing.
+    (8, 100.0, (90.0, 250.0), False, None),
+    (6, 100.0, (90.0, 250.0), False, None),
+    # Late in the year but out of reach on last year's showing.
+    (10, 85.0, (80.0, 80.0), False, None),
+    (11, 85.0, (80.0, 80.0), False, None),
+])
+def test_a_running_total_is_promoted_when_close_or_late_and_within_last_years_reach(
+        months, monthly, last_two, notable, reason):
+    f = _year_so_far(months, monthly, last_two_of_2025=last_two)
+    assert (f["notable"], f["notable_reason"]) == (notable, reason)
+    assert f["months_left"] == 12 - months
+
+
+def test_the_same_rule_holds_for_a_running_deficit():
+    f = _year_so_far(10, 100.0, sign=-1.0)
+    assert (f["notable"], f["notable_reason"]) == (True, "last_years_remaining_months")
+    assert f["text"] == (
+        "a deficit of $1,000 for January to October 2026, 83% of the full-year record "
+        "deficit of $1,200 in 2024; the remaining 2 months need more than $200 between "
+        "them to pass it; the same months of 2025 added $340")
+    assert _year_so_far(6, 100.0, sign=-1.0)["notable"] is False
+
+
+def test_a_running_total_already_past_the_record_says_so_and_names_no_requirement():
+    f = _year_so_far(10, 130.0, last_two_of_2025=(80.0, 80.0))
+    assert f["exceeded"] is True and f["notable_reason"] == "record_passed"
+    assert f["text"] == ("$1,300 for January to October 2026, already above the "
+                         "full-year record of $1,200 in 2024")
+
+
+def test_a_running_total_just_short_of_the_record_is_not_called_100_percent():
+    """1,196 of 1,200 rounds to 100%, which beside "December needs more to
+    pass it" would contradict itself."""
+    f = _year_so_far(11, 1196.0 / 11, last_two_of_2025=(80.0, 80.0))
+    assert f["share_of_record"] == pytest.approx(0.99667, abs=1e-5)
+    assert f["exceeded"] is False
+    assert ", just under 100% of the full-year record of $1,200 in 2024; December needs " in f["text"]
+    # An ordinary share is still a plain rounded percentage.
+    assert ", 92% of the full-year record" in _year_so_far(11, 100.0)["text"]
+
+
+def test_a_flat_leg_is_neither_a_rise_nor_a_fall():
+    pts = [Point(date(2024, 11, 1), 50.0), Point(date(2025, 11, 1), 50.0),
+           Point(date(2026, 11, 1), 51.0)]
+    (f,) = _facts(compute_basis(Series(pts), date(2026, 11, 1), W_FLOW), "two_year")
+    assert f["text"] == ("up 2.0% on a year earlier after no change the year before: "
+                         "2.0% above the level of two years earlier")
+    pts = [Point(date(2024, 11, 1), 40.0), Point(date(2025, 11, 1), 50.0),
+           Point(date(2026, 11, 1), 50.0)]
+    (f,) = _facts(compute_basis(Series(pts), date(2026, 11, 1), W_FLOW), "two_year")
+    assert f["text"] == ("unchanged on a year earlier after a 25.0% rise the year "
+                         "before: 25.0% above the level of two years earlier")
+    assert f["notable"] is False
+
+
+def test_the_gaps_report_lists_months_not_held_by_currency_or_says_there_are_none():
+    assert cf.gaps_report({}) == []
+    assert cf.gaps_report({"gacc_months_not_held": {"USD": {}, "CNY": {}}}) == [
+        "GACC partner lines: no month is missing inside any line's own span."]
+    out = cf.gaps_report({
+        "gacc_months_not_held": {"USD": {"2025-06-01": 62}, "CNY": {}},
+        "gacc_flow_lines_by_currency": {"USD": 64, "CNY": 64}})
+    assert out[0].startswith("GACC months not held inside a line's own span")
+    assert out[1:] == ["  USD 2025-06: 62 of 64 lines"]

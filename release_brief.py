@@ -1344,6 +1344,13 @@ def gacc_since_last(facts: dict[str, Fact]) -> dict | None:
             return None
         pct, basis = f.rate()
         prev = f.previous_rate(basis)
+        if prev is None and basis == "printed" and f.yoy.get("pct") is not None:
+            # GACC's printed rate is held for this month but not for the one
+            # before (its headline page for that month is not parsed). The
+            # row then uses the computed pair, so it is still one basis and
+            # a fixed row does not vanish.
+            pct, basis = float(f.yoy["pct"]), "computed"
+            prev = f.previous_rate(basis)
         if pct is None or prev is None:
             return None
         prior_value = f.yoy.get("prior_value")
@@ -1381,9 +1388,14 @@ def gacc_since_last(facts: dict[str, Fact]) -> dict | None:
         r["money_display"] = (
             ("+" if r["money"] >= 0 else "−") + cf.fmt_money(r["money"], r["currency"])
             if r.get("money") is not None else None)
+    prev_months = int(yp.get("months") or 1)
+    prev = date.fromisoformat(str(yp["period"])[:10])
     return {
         "prev_period": yp["period"],
-        "prev_months": int(yp.get("months") or 1),
+        "prev_months": prev_months,
+        # The release the rates are compared with, named as sentence copy.
+        "prev_label": (f"January and February {prev.year}" if prev_months == 2
+                       else cf.fmt_month(prev)),
         "rows": rows,
         "ranked": True,
         "basis_note": (
@@ -1808,7 +1820,7 @@ def method_guides() -> list[dict]:
                 "Phrases such as **the highest since**, **the sixth month "
                 "running** and **98% of the record year** are computed by "
                 "code from the stored figures and kept as findings, so each "
-                "cites the rows it compared. Four rules govern them.\n"
+                "cites the rows it compared. Six rules govern them.\n"
                 "\n"
                 "- **The window is stated.** GACC series start in January "
                 "2019 (March 2020 for the EU, whose earlier figures include "
@@ -1825,6 +1837,14 @@ def method_guides() -> list[dict]:
                 "comparison of rates uses one basis throughout.\n"
                 "- **First prints.** Each month is compared as it was first "
                 "published. Later revisions by the source are not applied.\n"
+                f"- **A record by a hair is worded as one.** Where a new high "
+                f"or low beats the previous one by less than "
+                f"{cf.NARROW_RECORD_MARGIN * 100:g}%, the line says \"by a "
+                "narrow margin\" and gives both figures, because a revision "
+                "could reverse it.\n"
+                "- **A month that is not held is named.** A comparison that "
+                "spans a month with no stored figure says which month, and a "
+                "run that crosses it is worded \"at least\".\n"
                 "\n"
                 "A combined January–February figure is never split. It is "
                 "compared as a two-month total, and where that cannot settle "
@@ -1844,12 +1864,21 @@ def method_guides() -> list[dict]:
                 "- **Fixed places.** The world, EU, UK and US lines always "
                 "appear, whatever they did.\n"
                 f"- **Unusual this month.** Other partner lines appear only "
-                f"when the partner has at least {floor} of trade in 12 months "
-                f"and the month, or its growth rate, is the highest or lowest "
-                f"for at least {cf.NOTABLE_SPAN_MONTHS} months, or it broke a "
-                f"run of at least {cf.NOTABLE_BREAK_AFTER} months. They are "
-                f"listed rarest first, at most {UNUSUAL_CAP}, and the page "
-                "says how many qualified. When none does, it says so.\n"
+                f"when the partner has at least {floor} of trade with China "
+                f"in 12 months (exports plus imports) and the month, or its "
+                f"growth rate, is the highest or lowest for at least "
+                f"{cf.NOTABLE_SPAN_MONTHS} months, or it broke a run of at "
+                f"least {cf.NOTABLE_BREAK_AFTER} months. They are listed "
+                f"rarest first and, where the rarity is equal, the larger "
+                f"change in money first. The first {UNUSUAL_CAP} are shown in "
+                f"full and up to {UNUSUAL_REST_CAP} more in a fold. The page "
+                "says how many qualified and how they divide between lines "
+                "pointing up and lines pointing down, because in a strong "
+                "month most partners set highs and the count is the context "
+                "for any one of them. When the lines shown all point one way "
+                "and a qualifying line points the other, the last place is "
+                "kept for the rarest such line. When no line qualifies, the "
+                "page says so.\n"
                 "- **Left out of the ranked lists.** Hong Kong and Macao, "
                 "because most goods sent there move on (they keep their rows "
                 "in By country), and the RCEP and Belt and Road blocs, "
@@ -2015,12 +2044,24 @@ def _dry_gacc(facts: dict[str, Fact], anchor: date) -> list[str]:
             f"  rule: {un['rule']}"]
     if un["null"]:
         out.append(f"  {un['null']}")
+    if un["split"]:
+        out.append(f"  split: {un['split']}")
     for r in un["rows"]:
         rate = f", {r['rate']} ({r['rate_basis']})" if r.get("rate") else ""
-        out.append(f"  - {r['subject']}: {r['value']}{rate}: {r['text']} "
+        mark = " [against the others]" if r["against_the_others"] else ""
+        out.append(f"  - {r['subject']}{mark}: {r['value']}{rate}: {r['text']} "
                    f"[{r['rarity_months']} months]")
         for more in r["more"]:
             out.append(f"       also: {more}")
+    if un["rest"]:
+        out.append(f"  the other {len(un['rest']) + un['rest_unlisted']} that "
+                   "qualified (in a fold on the page):")
+        for r in un["rest"]:
+            rate = f", {r['rate']} ({r['rate_basis']})" if r.get("rate") else ""
+            out.append(f"     . {r['subject']}: {r['value']}{rate}: {r['text']} "
+                       f"[{r['rarity_months']} months]")
+        if un["rest_unlisted"]:
+            out.append(f"     and {un['rest_unlisted']} more, not listed")
     out += [""] + _dry_drivers(drivers, "Drivers of the change in exports")
     out += [""] + _dry_drivers(gacc_drivers(facts, "import"),
                                "Drivers of the change in imports")

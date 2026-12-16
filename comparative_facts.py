@@ -730,8 +730,14 @@ class _Calc:
             else:
                 span = months_between(stop.period, a.period)
                 missing = self._missing_between(stop.period, a.period)
-            if span < MIN_STORE_SPAN_MONTHS:
+            # A month that equals the anchor is not beaten by it, so the scan
+            # passes it. But the level was last reached then, and that is how
+            # rare this month is, however long ago a higher (lower) one was.
+            # Without this a flat series sets a "record" every month.
+            rarity = months_between(ties[0].period, a.period) if ties else span
+            if rarity < MIN_STORE_SPAN_MONTHS:
                 continue
+            tied_record = window_record and bool(ties)
             if direction == "high":
                 better = sum(1 for i in singles if i.cmp > a.value)
             else:
@@ -753,7 +759,17 @@ class _Calc:
                 else:
                     text = f"the {words} in the {self.window_months()} months of data held"
                 core = text
-                if runner is not None:
+                if tied_record:
+                    # Equal to the highest (lowest) figure held: a joint
+                    # record, worded as one, and never "by a narrow margin".
+                    others = len(ties) - 1
+                    also = self._month_words(ties[0].period)
+                    if others:
+                        also += f" and {others} earlier month{'s' if others != 1 else ''}"
+                    text = core = f"equal to {text} (matching {also})"
+                    evidence.append(_evidence(ties[0].period, ties[0].value,
+                                              ties[0].obs_ids, "equals"))
+                elif runner is not None:
                     label = "high" if direction == "high" else "low"
                     runner_month = self._month_words(date.fromisoformat(runner["period"]))
                     if runner["value"]:
@@ -783,7 +799,7 @@ class _Calc:
                                  f"in {runner_month}")
                     evidence.append(_evidence(date.fromisoformat(runner["period"]),
                                               runner["value"], runner["obs_ids"], "previous_extreme"))
-                notable = long_enough
+                notable = long_enough and (not tied_record or rarity >= NOTABLE_SPAN_MONTHS)
             else:
                 if stop.months == 2:
                     text = (
@@ -795,7 +811,7 @@ class _Calc:
                 core = text
                 evidence.append(_evidence(stop.period, stop.value, stop.obs_ids,
                                           "last_beaten_by", months=stop.months))
-                notable = span >= NOTABLE_SPAN_MONTHS
+                notable = rarity >= NOTABLE_SPAN_MONTHS
             # `text` is the whole claim with every qualification. `text_short`
             # leaves out the two notes that are normally the same for every
             # line of a source: the combined January-February figures and the
@@ -803,9 +819,11 @@ class _Calc:
             # and `missing_months`) instead of in every sentence. `text_core`
             # is the claim alone (no runner-up), for a sentence that already
             # carries several figures.
-            text_short = text + self._suffixes(ties, [], [])
-            text_core = core + self._suffixes(ties, [], [])
-            text += self._suffixes(ties, skipped, missing)
+            # A joint record already names the month it matches.
+            shown_ties = [] if tied_record else ties
+            text_short = text + self._suffixes(shown_ties, [], [])
+            text_core = core + self._suffixes(shown_ties, [], [])
+            text += self._suffixes(shown_ties, skipped, missing)
             out.append({
                 "kind": "extreme",
                 "direction": direction,
@@ -813,9 +831,10 @@ class _Calc:
                 "since_value": None if window_record else stop.value,
                 "since_is_combined": bool(stop is not None and stop.months == 2),
                 "window_record": window_record,
+                "tied": bool(ties),
                 "window_start": self.window_first_month.isoformat(),
                 "months_span": span,
-                "rarity_months": span,
+                "rarity_months": rarity,
                 "rank": better + 1,
                 "n_compared": len(singles) + 1,
                 "runner_up": runner,
@@ -870,6 +889,11 @@ class _Calc:
                 gap_years = a.period.year - stop.period.year
                 if gap_years < 3:
                     continue
+            # The same level in a recent year is not rare either (see
+            # level_extremes): a year that equals the anchor counts as the
+            # last time the level was reached.
+            if ties and a.period.year - ties[0].period.year < 3:
+                continue
             if self.s.kind == "balance":
                 noun = self.noun_for(a.value)
                 if a.value >= 0:
@@ -881,13 +905,16 @@ class _Calc:
                 adj = "highest" if direction == "high" else "lowest"
                 words = f"{adj} {name}"
             evidence = [_evidence(a.period, a.value, a.obs_ids, "anchor", months=a.months)]
-            if stop is None:
+            if stop is None and ties:
+                text = (f"equal to the {words} in {self.held_since()} "
+                        f"({n_years} years compared, matching {ties[0].period.year})")
+            elif stop is None:
                 text = f"the {words} in {self.held_since()} ({n_years} years compared)"
             else:
                 text = f"the {words} since {stop.period.year} ({self.describe(stop.value)})"
                 evidence.append(_evidence(stop.period, stop.value, stop.obs_ids, "last_beaten_by"))
-            if ties:
-                text += f"; matching {ties[0].period.year}"
+                if ties:
+                    text += f"; matching {ties[0].period.year}"
             if not_comparable:
                 yrs = ", ".join(str(y) for y in not_comparable)
                 text += f"; {yrs} excluded because January and February were published as one figure"
@@ -897,6 +924,7 @@ class _Calc:
                 "since_year": None if stop is None else stop.period.year,
                 "since_value": None if stop is None else stop.value,
                 "window_record": stop is None,
+                "tied": bool(ties),
                 "years_compared": n_years,
                 "not_comparable_years": not_comparable,
                 "rarity_months": 12 * (n_years if stop is None else a.period.year - stop.period.year),
@@ -939,7 +967,10 @@ class _Calc:
             )
             window_record = stop is None
             span = rate_window if window_record else months_between(stop.period, a.period)
-            if span < MIN_STORE_SPAN_MONTHS:
+            # As for levels: an equal rate is the last time this rate was
+            # reached. Printed rates carry one decimal, so ties are ordinary.
+            rarity = months_between(ties[0].period, a.period) if ties else span
+            if rarity < MIN_STORE_SPAN_MONTHS:
                 continue
             if direction == "high":
                 words = "fastest year-on-year growth" if r > 0 else "smallest year-on-year fall"
@@ -958,7 +989,9 @@ class _Calc:
                     if long_enough else
                     f"the {words} in the {rate_window} months of rates held ({basis_words})"
                 )
-                notable = long_enough
+                if ties:
+                    text = f"equal to {text}, matching {fmt_month(ties[0].period)}"
+                notable = long_enough and (not ties or rarity >= NOTABLE_SPAN_MONTHS)
             else:
                 moved = "up" if stop.cmp >= 0 else "down"
                 if stop.months == 2:
@@ -968,9 +1001,9 @@ class _Calc:
                 text = f"the {words} since {when} ({moved} {fmt_pct(stop.cmp)}, {basis_words})"
                 evidence.append(_evidence(stop.period, stop.value, stop.obs_ids,
                                           "last_beaten_by", months=stop.months))
-                notable = span >= NOTABLE_SPAN_MONTHS
-            if ties:
-                text += f"; matching {fmt_month(ties[0].period)}"
+                notable = rarity >= NOTABLE_SPAN_MONTHS
+                if ties:
+                    text += f"; matching {fmt_month(ties[0].period)}"
             out.append({
                 "kind": "rate_extreme",
                 "direction": direction,
@@ -979,9 +1012,10 @@ class _Calc:
                 "since": None if window_record else stop.period.isoformat(),
                 "since_rate": None if window_record else stop.cmp,
                 "window_record": window_record,
+                "tied": bool(ties),
                 "window_start": first_rate_period.isoformat(),
                 "months_span": span,
-                "rarity_months": span,
+                "rarity_months": rarity,
                 "ties": [i.period.isoformat() for i in ties],
                 "notable": bool(notable),
                 "text": text,
@@ -1172,14 +1206,17 @@ class _Calc:
         if block is None:
             return []
         now, prior, both = block["leg_now_pct"], block["leg_prior_pct"], block["pct"]
-        up_now = "up" if now >= 0 else "down"
-        prior_word = "rise" if prior >= 0 else "fall"
         if abs(both) < 0.005:
             tail = "level with two years earlier"
         else:
             tail = f"{fmt_pct(both)} {'above' if both > 0 else 'below'} the level of two years earlier"
-        text = (f"{up_now} {fmt_pct(now)} on a year earlier after a {fmt_pct(prior)} "
-                f"{prior_word} the year before: {tail}")
+        # A leg that prints as 0.0% is neither a rise nor a fall.
+        flat = 0.0005
+        now_words = ("unchanged on a year earlier" if abs(now) < flat else
+                     f"{'up' if now > 0 else 'down'} {fmt_pct(now)} on a year earlier")
+        prior_words = ("no change the year before" if abs(prior) < flat else
+                       f"a {fmt_pct(prior)} {'rise' if prior > 0 else 'fall'} the year before")
+        text = f"{now_words} after {prior_words}: {tail}"
         base_effect = (
             (now > 0) != (prior > 0)
             and abs(now) >= TWO_YEAR_BASE_EFFECT_LEG
@@ -1321,7 +1358,12 @@ class _Calc:
                 # monthly figure of $114.1bn).
                 when = f"December {year - 1}" if left == 1 else f"the same months of {year - 1}"
                 tail += f"; {when} added {self.money(last)}"
-            text = (f"{thing} for {span} {year}, {share * 100:.0f}% of {rec_words}; {tail}{note}")
+            share_words = f"{share * 100:.0f}%"
+            if share < 1 and share_words == "100%":
+                # Short of the record, however narrowly: a rounded "100%"
+                # beside "needs more than X to pass it" contradicts itself.
+                share_words = "just under 100%"
+            text = (f"{thing} for {span} {year}, {share_words} of {rec_words}; {tail}{note}")
             # Notable when the total is already close to the record, or, late
             # in the year, when the same remaining months a year earlier would
             # be enough to pass it (89% with two months left can be nearer a
@@ -1673,6 +1715,7 @@ def facts_digest(bases: dict[str, dict]) -> str:
                 "state": f.get("state"),
                 "since": f.get("since") or f.get("since_year"),
                 "window_record": f.get("window_record"),
+                "tied": f.get("tied"),
                 "periods": f.get("periods"),
                 "count": f.get("count"),
                 "threshold": f.get("threshold"),

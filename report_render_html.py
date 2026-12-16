@@ -2038,7 +2038,7 @@ def _gacc_since_last_dumbbell_svg(rows: list[dict]) -> str:
     for i, r in enumerate(plot):
         cy = top + i * row_h + row_h / 2
         px, cx = x(r["prev_yoy"] * 100), x(r["cur_yoy"] * 100)
-        col = _UP if r["delta"] >= 0 else _DOWN
+        col = _swing_colour(r["delta"])
         flow_lbl = ("exports to" if r["flow"] == "export" else "imports from")
         label = f"China’s {flow_lbl} {r['label']}"
         parts.append(f'<text x="205" y="{cy + 3.5:.1f}" font-size="11.5" '
@@ -2113,7 +2113,7 @@ def _gacc_since_last_html(gp, payloads: dict | None = None) -> str:
         f"<td>{html.escape(r['basis'])}</td>",
         f'<td class="num">{r["prev_yoy"] * 100:+.1f}%</td>',
         f'<td class="num">{r["cur_yoy"] * 100:+.1f}%</td>',
-        f'<td class="num" style="color:{_UP if r["delta"] >= 0 else _DOWN}">'
+        f'<td class="num" style="color:{_swing_colour(r["delta"])}">'
         f'{_swing_pp(r["delta"])}</td>',
         f'<td><span class="token">finding/{r["finding_id"]}</span></td>',
         "</tr>"]) for r in rows]
@@ -2151,6 +2151,15 @@ def _swing_pp(delta: float) -> str:
     to nothing reads '0.0pp', never '-0.0pp'."""
     pp = delta * 100
     return "0.0pp" if abs(pp) < 0.05 else f"{pp:+.1f}pp"
+
+
+def _swing_colour(delta: float) -> str:
+    """Green for a rise in the rate, red for a fall, and neither for a swing
+    that prints as 0.0pp: colour must not say 'down' where the figure says
+    nothing moved."""
+    if abs(delta * 100) < 0.05:
+        return _MUTED
+    return _UP if delta > 0 else _DOWN
 
 
 def _brief_html(b: dict | None, payloads: dict | None) -> str:
@@ -2427,13 +2436,9 @@ def _gacc_since_last_ranked_html(gp, payloads: dict | None) -> str:
     the most money rather than the most percentage points."""
     sl = gp.since_last or {}
     rows = sl.get("rows") or []
-    try:
-        from datetime import date as _d
-        prev = _d.fromisoformat(sl["prev_period"])
-        prev_lbl = (f"January and February {prev.year}"
-                    if int(sl.get("prev_months") or 1) == 2 else _fmt_month(prev))
-    except (ValueError, TypeError, KeyError):
-        prev_lbl = str(sl.get("prev_period") or "previous")
+    # The previous release is named by the builder, in full, as the rest of
+    # the computed copy names months.
+    prev_lbl = str(sl.get("prev_label") or sl.get("prev_period") or "previous")
     head = ('<h2 class="lead">Since the last read</h2>'
             f'<p class="kicker">How year-on-year readings moved against the '
             f"{html.escape(prev_lbl)} release. The world, EU, UK and US rows "
@@ -2450,7 +2455,7 @@ def _gacc_since_last_ranked_html(gp, payloads: dict | None) -> str:
             f"{_t(r['label'])}{fixed}</td>",
             f'<td class="num">{r["prev_yoy"] * 100:+.1f}%</td>',
             f'<td class="num">{r["cur_yoy"] * 100:+.1f}%</td>',
-            f'<td class="num" style="color:{_UP if r["delta"] >= 0 else _DOWN}">'
+            f'<td class="num" style="color:{_swing_colour(r["delta"])}">'
             f"{_swing_pp(r['delta'])}</td>",
             f'<td class="num">{_t(r.get("money_display") or "—")}</td>',
             f"<td>{tok}</td>",
