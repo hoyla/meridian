@@ -1914,6 +1914,11 @@ def _dry_gacc(facts: dict[str, Fact], anchor: date) -> list[str]:
     return out
 
 
+# The calibration table names this many qualifying lines per month, rarest
+# first; the count column still gives them all.
+_CALIBRATION_NAMES = 8
+
+
 def _dry_gacc_calibration(lines: list, fx: dict, anchors: list[date]) -> list[str]:
     """One row per month: how many lines would reach the unusual list, which
     ones, and how much of the world total the drivers cast covers."""
@@ -1946,7 +1951,9 @@ def _dry_gacc_calibration(lines: list, fx: dict, anchors: list[date]) -> list[st
         names = "; ".join(
             f"{f.name} {f.flow} ({u['kind']}"
             + (f" {u.get('direction') or u.get('state') or ''}".rstrip())
-            + f", {m})" for m, f, u in cands)
+            + f", {m})" for m, f, u in cands[:_CALIBRATION_NAMES])
+        if len(cands) > _CALIBRATION_NAMES:
+            names += f"; and {len(cands) - _CALIBRATION_NAMES} more"
         out.append(f"{anchor:%Y-%m}  {len(facts):>6}{len(cands):>9}{shares[0]:>21}"
                    f"{shares[1]:>6}  {names}")
     out += ["",
