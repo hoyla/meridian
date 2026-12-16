@@ -88,6 +88,11 @@ COUNT_ABOVE_MAX_STORED = 12
 COUNT_ABOVE_NOTABLE = 3
 # A running total is notable once it reaches this share of the record year.
 RUNNING_TOTAL_NOTABLE_SHARE = 0.9
+# ... or, with at most this many months of the year left, when the same
+# remaining months a year earlier would be enough to pass the record. Without
+# the limit the second test fires from January ("17% of the record; the
+# remaining 10 months need more than ..."), which reads as a forecast.
+RUNNING_TOTAL_PACE_MONTHS_LEFT = 3
 # A two-year comparison is notable when the two one-year legs point opposite
 # ways and each is at least this large (a base effect).
 TWO_YEAR_BASE_EFFECT_LEG = 0.10
@@ -1249,13 +1254,17 @@ class _Calc:
                 when = f"December {year - 1}" if left == 1 else f"the same months of {year - 1}"
                 tail += f", against {self.money(last)} in {when}"
             text = (f"{thing} for {span} {year}, {share * 100:.0f}% of {rec_words}; {tail}{note}")
-            # Notable when the total is already close to the record, or when
-            # the same remaining months a year earlier would be enough to
-            # pass it (89% with two months left can be nearer a record than
-            # 95% with one). The second test is arithmetic on stored figures,
-            # not a forecast, and the sentence states both numbers.
+            # Notable when the total is already close to the record, or, late
+            # in the year, when the same remaining months a year earlier would
+            # be enough to pass it (89% with two months left can be nearer a
+            # record than 95% with one). The second test is arithmetic on
+            # stored figures, not a forecast, and the sentence states both
+            # numbers; it is limited to the last months of the year because
+            # early in the year it says little more than "last year was big".
             sign = 1.0 if cur > 0 else -1.0
-            on_pace = last is not None and (last - rt["needed"]) * sign >= 0
+            on_pace = (last is not None
+                       and left <= RUNNING_TOTAL_PACE_MONTHS_LEFT
+                       and (last - rt["needed"]) * sign >= 0)
             notable = share >= RUNNING_TOTAL_NOTABLE_SHARE or on_pace
             notable_reason = ("share_of_record" if share >= RUNNING_TOTAL_NOTABLE_SHARE
                               else "last_years_remaining_months" if on_pace else None)

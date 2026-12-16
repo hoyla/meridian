@@ -408,6 +408,29 @@ def base_effect_sentence(f: Fact) -> str:
             f"before, which leaves the figure {tail}.")
 
 
+def combined_year_earlier(f: Fact | None) -> str:
+    """For a February published on its own whose year-earlier February sat
+    inside a combined January-February figure, there is no like-for-like
+    month to compare with. The comparison that can be made is the two months
+    together, which the finding stores as worded text. Returns that text, or
+    '' when the line has a year-on-year rate of its own or no such block."""
+    if f is None or f.rate()[0] is not None:
+        return ""
+    if f.yoy.get("reason") != "combined_release":
+        return ""
+    return (f.basis.get("jan_feb") or {}).get("text") or ""
+
+
+def _figure_and_rate(s: str, f: Fact, *, previous: bool) -> str:
+    """Append the year-on-year comparison to a sentence that has just stated
+    the month's figure: the rate as a clause, or, where only the two-month
+    comparison exists, that comparison in brackets."""
+    both = combined_year_earlier(f)
+    if both:
+        return f"{s} ({both})"
+    return f"{s}, {_rate_clause(f, previous=previous)}"
+
+
 def flow_sentence(f: Fact, *, subject: str | None = None, when: bool = True,
                   previous: bool = True, lead: bool = True,
                   core: bool = False) -> str:
@@ -417,7 +440,7 @@ def flow_sentence(f: Fact, *, subject: str | None = None, when: bool = True,
     s = f"{_cap(subj)} were {cf.fmt_money(f.value, f.currency)}"
     if when:
         s += f" in {_when(f.period, f.months)}"
-    s += f", {_rate_clause(f, previous=previous)}"
+    s = _figure_and_rate(s, f, previous=previous)
     fact = f.lead_fact() if lead else None
     if fact and fact["kind"] == "running_total":
         # A running total describes the year, not the month, so it is a
@@ -437,7 +460,7 @@ def balance_sentence(f: Fact, *, subject: str | None = None, when: bool = True,
     s = f"{_cap(subj)} was {cf.fmt_money(f.value, f.currency)}"
     if when:
         s += f" in {_when(f.period, f.months)}"
-    s += f", {_rate_clause(f, previous=False)}"
+    s = _figure_and_rate(s, f, previous=False)
     mom = f.changes.get("mom") or {}
     fact = f.lead_fact() if lead else None
     # When the lead fact names last month as the previous extreme, it already
@@ -948,7 +971,11 @@ def gacc_brief(facts: dict[str, Fact], *, period: date,
         sentences.append(flow_sentence(wm, subject="imports", when=False, core=True))
     for f, word in ((wx, "Exports"), (wm, "Imports")):
         jf = (f.basis.get("jan_feb") if f is not None else None)
-        if jf and jf.get("pct") is not None:
+        # Where February has a rate of its own, the two months together are
+        # still the comparison that survives the moving Lunar New Year, so
+        # they get a sentence. Where it has none, the figure's own sentence
+        # already carries the two-month comparison in brackets.
+        if jf and jf.get("pct") is not None and not combined_year_earlier(f):
             sentences.append(
                 f"{word} for January and February together were "
                 f"{cf.fmt_money(jf['value'], f.currency)}, {_updown(jf['pct'])} "
@@ -1929,6 +1956,103 @@ def _dry_gacc_calibration(lines: list, fx: dict, anchors: list[date]) -> list[st
     return out
 
 
+# The alternatives the sensitivity table tries. A span below NOTABLE_SPAN_MONTHS
+# cannot be tried here: the stored facts are only marked from that span up.
+_SENSITIVITY_FLOORS_EUR = (5e9, 10e9, 20e9, 50e9)
+_SENSITIVITY_SPANS = (24, 36, 60)
+
+
+def _unusual_count(facts: dict[str, Fact], floor_eur: float, span: int) -> int:
+    """How many lines the unusual rule would list with another value floor
+    and another span, everything else as the rule stands."""
+    n = 0
+    for f in facts.values():
+        promo = f.promotion
+        series = f.series
+        if promo.get("fixed_place") or promo.get("entrepot") or f.flow == "balance":
+            continue
+        if (series.get("entity") or {}).get("aggregate_kind") in cf.OVERLAPPING_AGGREGATES:
+            continue
+        trade = promo.get("trade_12m_eur")
+        if trade is None or trade < floor_eur:
+            continue
+        for fact in f.basis.get("facts") or []:
+            if not fact.get("notable"):
+                continue
+            if (fact["kind"] in ("extreme", "rate_extreme")
+                    and fact.get("rarity_months", 0) >= span):
+                n += 1
+                break
+            if fact["kind"] == "streak" and fact.get("state") == "break":
+                n += 1
+                break
+    return n
+
+
+def _dry_gacc_sensitivity(lines: list, fx: dict, anchors: list[date]) -> list[str]:
+    """How the length of the unusual list would change with another value
+    floor or span: the evidence for the two constants, one row per month."""
+    grid = [(fl, sp) for fl in _SENSITIVITY_FLOORS_EUR for sp in _SENSITIVITY_SPANS]
+    head = "".join(f"{f'€{fl / 1e9:.0f}bn/{sp}m':>11}" for fl, sp in grid)
+    out = ["", "== GACC sensitivity: lines on the unusual list by value floor and span ==",
+           f"{'month':<9}{head}"]
+    for anchor in anchors:
+        facts = facts_in_memory(lines, anchor, fx, family="gacc")
+        if not gacc_available(facts):
+            continue
+        out.append(f"{anchor:%Y-%m}  " + "".join(
+            f"{_unusual_count(facts, fl, sp):>11}" for fl, sp in grid))
+    out += ["",
+            f"The rule as it stands is €{cf.VALUE_FLOOR_EUR_12M / 1e9:.0f}bn and "
+            f"{cf.NOTABLE_SPAN_MONTHS} months."]
+    return out
+
+
+def _dry_gacc_lines(lines: list, facts: dict[str, Fact]) -> list[str]:
+    """Every GACC partner held, largest first: its labels as GACC printed
+    them, the months held, its 12 months of trade in euros and how the rules
+    treat it. The check on the drivers cast and on label spellings."""
+    by_partner: dict[str, dict] = {}
+    for line in lines:
+        if line.family != "gacc" or line.partner_key is None or line.flow != "export":
+            continue
+        f = facts.get(line.key)
+        entity = line.entity or {}
+        tags = []
+        if line.fixed_place:
+            tags.append("fixed")
+        if line.entrepot:
+            tags.append("entrepôt")
+        if entity.get("aggregate_kind") in cf.OVERLAPPING_AGGREGATES:
+            tags.append("overlapping bloc")
+        if line.partner_key in GACC_DRIVER_CAST:
+            tags.append("cast")
+        by_partner[line.partner_key] = {
+            "name": entity.get("name") or line.subject,
+            "labels": entity.get("labels") or [entity.get("raw_label")],
+            "first": line.anchors[0] if line.anchors else None,
+            "last": line.anchors[-1] if line.anchors else None,
+            "n": len(line.anchors),
+            "trade": (f.promotion.get("trade_12m_eur") if f is not None else None),
+            "tags": tags,
+        }
+    rows = sorted(by_partner.items(),
+                  key=lambda kv: (-(kv[1]["trade"] or 0.0), kv[0]))
+    out = ["", f"== GACC partners held: {len(rows)} ==",
+           f"{'partner':<34}{'12m trade':>11}  {'months held':<24}rules / labels as printed"]
+    for key, r in rows:
+        trade = cf.fmt_money(r["trade"], "EUR") if r["trade"] is not None else "n/a"
+        held = (f"{r['first']:%Y-%m} to {r['last']:%Y-%m} ({r['n']})"
+                if r["first"] else "none")
+        labels = " | ".join(str(x) for x in (r["labels"] or []) if x)
+        out.append(f"{key:<34}{trade:>11}  {held:<24}"
+                   f"[{', '.join(r['tags']) or '-'}] {labels}")
+    out += ["",
+            "12m trade = exports plus imports over the 12 months to the month shown, in",
+            "euros at ECB monthly averages (n/a where a month or a rate is missing)."]
+    return out
+
+
 def dry_run_report(months: int = 12, period: date | None = None) -> str:
     """What both tabs would say first, computed in memory from the stored
     figures. Writes nothing. `period` picks a month other than the latest
@@ -1943,9 +2067,13 @@ def dry_run_report(months: int = 12, period: date | None = None) -> str:
     world = next((l for l in lines if l.key == "gacc:agg:world:export"), None)
     if world is not None and world.anchors:
         anchor = period if period in world.anchors else world.anchors[-1]
-        out += _dry_gacc(facts_in_memory(lines, anchor, fx, family="gacc"), anchor)
+        gacc_facts = facts_in_memory(lines, anchor, fx, family="gacc")
+        out += _dry_gacc(gacc_facts, anchor)
         idx = world.anchors.index(anchor)
-        out += _dry_gacc_calibration(lines, fx, world.anchors[max(0, idx - months + 1): idx + 1])
+        window = world.anchors[max(0, idx - months + 1): idx + 1]
+        out += _dry_gacc_calibration(lines, fx, window)
+        out += _dry_gacc_sensitivity(lines, fx, window)
+        out += _dry_gacc_lines(lines, gacc_facts)
     else:
         out.append("== GACC: no world export line held ==")
 
