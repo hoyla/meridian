@@ -438,6 +438,25 @@ _CAVEAT_GLOSSARY: dict[str, str] = {
         "cycles. The aggregate is methodologically imperfect — usable for "
         "headline scale, not for tight quantitative claims."
     ),
+    "first_print": (
+        "Every month is compared as it stood when it was first published. "
+        "GACC's preliminary figures and Eurostat's and HMRC's first releases "
+        "are all revised later, and those revisions are not applied here. A "
+        "record or a growth rate on first-release figures can differ a little "
+        "from the same claim on the source's current series: say 'on "
+        "first-release figures' or check the source before printing a record."
+    ),
+    "gacc_eu_series_starts_2020_03": (
+        "GACC's EU figures included the UK until January 2020. The series "
+        "used here starts in March 2020, the first month that is cleanly "
+        "EU-27, so 'the highest in data held' means since March 2020 and "
+        "full-year totals start in 2021."
+    ),
+    "uk_single_month_lumpy": (
+        "A single month of UK trade with China can be moved by one-off "
+        "shipments (gold, aircraft, machinery). Check the commodity detail "
+        "before reading a monthly high or low as a change in the trend."
+    ),
 }
 
 

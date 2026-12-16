@@ -32,6 +32,7 @@ from typing import Any
 
 import anomalies
 import briefing_pack
+import comparative_facts
 import fx
 import llm_framing
 import portal_publish  # cheap — its GCS deps are lazy-imported inside functions
@@ -668,6 +669,16 @@ def _run_periodic_cycle(
         anomalies.detect_china_all_goods_share,
     )
 
+    # Comparative facts: records, streaks, counts above a round number,
+    # two-year change and the running total against the record year, for
+    # every monthly line held (GACC by partner, Eurostat, HMRC), each in the
+    # currency its source publishes. Runs last among the deterministic
+    # analysers and reads observations only, so it depends on none of them.
+    counts["comparative_facts"] = _run_analyser(
+        "comparative_facts", comparative_facts.SUBKIND,
+        comparative_facts.detect_comparative_facts,
+    )
+
     if not skip_llm:
         log.info("periodic-run: running llm-framing")
         t_start_llm = time.monotonic()
@@ -1005,6 +1016,16 @@ def _run_gacc_update_cycle(
             ckey, "gacc_commodity_yoy", anomalies.detect_gacc_commodity_yoy,
             flow_label=flow_str, flow=flow_str,
         )
+    # Comparative facts for the GACC lines only (nothing else moved on this
+    # track). The count key deliberately does NOT start with "gacc_": the
+    # reporter email sums inserted_new over keys with that prefix to say how
+    # many year-on-year findings a release produced, and these are a
+    # different kind of finding.
+    counts["comparative_facts"] = _run_analyser_logged(
+        "comparative_facts", comparative_facts.SUBKIND,
+        comparative_facts.detect_comparative_facts,
+        families=("gacc",),
+    )
 
     # --- Rebuild the portal snapshot (the whole one-blob report: the GACC
     # tab reflects the fresh period; the Full-briefing tab's deterministic

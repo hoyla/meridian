@@ -260,6 +260,8 @@ def _arithmetic(subkind: str, detail: dict | None) -> list[str]:
                    "country split exists in this source; not an EU-specific "
                    "figure.")
         return out
+    if subkind.startswith("comparative_facts"):
+        return _comparative_facts_arithmetic(d)
     if subkind.startswith("cn8_yoy_mover"):
         t = d.get("totals") or {}
         prod = d.get("product") or {}
@@ -288,6 +290,97 @@ def _arithmetic(subkind: str, detail: dict | None) -> list[str]:
                    + " A 'worth a look' cue, not a headline-grade finding.")
         return out
     return []
+
+
+_CURRENCY_WORDS = {"USD": "dollars", "CNY": "yuan", "EUR": "euros", "GBP": "sterling"}
+
+
+def _comparative_facts_arithmetic(d: dict) -> list[str]:
+    """The drawer for a comparative_facts finding: the level and its rates in
+    each published currency (printed and computed side by side), every fact
+    with the months and figures it compared, the window, and the conversion
+    paths behind any euro figure shown beside it."""
+    import comparative_facts as cf
+    from datetime import date as _date
+
+    out: list[str] = []
+    bases = d.get("bases") or {}
+    primary = d.get("primary_basis")
+    order = ([primary] if primary in bases else []) + [c for c in sorted(bases) if c != primary]
+
+    def month_words(iso: str, months: int = 1) -> str:
+        m = _date.fromisoformat(iso)
+        return f"January-February {m.year}" if months == 2 else cf.fmt_month(m)
+
+    def signed(pct: float) -> str:
+        return f"{pct * 100:+.1f}%"
+
+    for ccy in order:
+        b = bases[ccy]
+        lvl, yoy = b["level"], (b.get("changes") or {}).get("yoy") or {}
+        line = (f"In {_CURRENCY_WORDS.get(ccy, ccy)}, as published: {lvl['text']} "
+                f"in {month_words(lvl['period'], lvl.get('months', 1))}.")
+        if yoy.get("prior_value") is not None:
+            line += f" A year earlier: {cf.fmt_money(yoy['prior_value'], ccy)}"
+            if yoy.get("pct") is not None:
+                line += (f", so {signed(yoy['pct'])} computed from the stored "
+                         "first-release figures")
+            if yoy.get("printed_pct") is not None:
+                line += f"; the source's own printed rate is {signed(yoy['printed_pct'])}"
+            line += "."
+        elif yoy.get("reason") == "combined_release":
+            line += (" No like-for-like month a year earlier: January and February "
+                     "were published as one figure that year.")
+        out.append(line)
+        for f in b.get("facts") or []:
+            ev = "; ".join(
+                f"{month_words(e['period'], e.get('months', 1)) if e.get('months', 1) <= 2 else e['period'][:4]} "
+                f"{cf.fmt_money(e['value'], ccy)}"
+                for e in f.get("evidence") or []
+            )
+            text = f["text"][:1].upper() + f["text"][1:]
+            out.append(f"{text}." + (f" Figures compared: {ev}." if ev else ""))
+        win = (b.get("window") or {}).get("statement")
+        if win:
+            out.append(win)
+    diffs = d.get("cross_currency") or []
+    if diffs:
+        out.append(
+            "The dollar and yuan tables do not support identical claims this month ("
+            + "; ".join("/".join(str(x) for x in df["claim"]) for df in diffs)
+            + "): the difference is the exchange rate, and each claim above names its currency."
+        )
+    check = d.get("printed_check") or {}
+    for ccy, kinds in sorted(check.items()):
+        for kind, chk in sorted(kinds.items()):
+            a = chk.get("partner_table_value", chk.get("computed_value"))
+            if a is None or chk.get("headline_table_value") is None:
+                continue
+            out.append(
+                f"GACC's headline table and partner table "
+                f"{'agree' if chk.get('agree') else 'DISAGREE'} for this figure "
+                f"({cf.fmt_money(chk['headline_table_value'], ccy)} and "
+                f"{cf.fmt_money(a, ccy)}, {kind.replace('_', ' ')})."
+            )
+    eur = d.get("eur") or {}
+    paths = []
+    if (eur.get("via_cny") or {}).get("value") is not None:
+        paths.append(f"{cf.fmt_money(eur['via_cny']['value'], 'EUR')} converting the yuan table")
+    if (eur.get("via_usd") or {}).get("value") is not None:
+        paths.append(f"{cf.fmt_money(eur['via_usd']['value'], 'EUR')} converting the dollar table")
+    if paths:
+        out.append("Euro context, at ECB monthly average rates: " + ", ".join(paths)
+                   + ". A conversion, not a published figure; no record is claimed in euros.")
+    if (eur.get("stored") or {}).get("value") is not None:
+        out.append(f"Euro context: {cf.fmt_money(eur['stored']['value'], 'EUR')}, "
+                   "as converted from sterling when the month was ingested.")
+    if d.get("withheld_bases"):
+        out.append("Withheld in " + ", ".join(d["withheld_bases"]) + ": GACC's two "
+                   "tables disagree about this month beyond rounding.")
+    if out:
+        out.append("First-release figures throughout: each month as stored when it "
+                   "was first published, without the source's later revisions.")
+    return out
 
 
 def _replay_sql(observation_ids: list[int]) -> str | None:

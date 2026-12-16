@@ -1,0 +1,2765 @@
+"""Comparative facts: the comparisons that turn a figure into a story.
+
+A level or a growth rate on its own is not news. What a reporter needs is the
+comparison that gives it meaning: the highest since when, the third month
+running, the fourth month above a round number, flat over two years, how far
+the running total is from the record year. This module computes those
+comparisons deterministically for every monthly series Meridian holds and
+stores each set as a finding (subkind ``comparative_facts``), so a "record"
+on a page carries a citation back to the observations it was computed from.
+
+Layout
+------
+1. A pure engine (no database): ``Point``, ``Series``, ``Wording`` and
+   ``compute_basis``. Everything in it is arithmetic on a list of monthly
+   points plus plain-English wording; it is unit-tested without Postgres.
+2. Loaders that build ``Series`` from stored observations (GACC by partner in
+   dollars and yuan, Eurostat in euros, HMRC in sterling).
+3. The analyser ``detect_comparative_facts``, which emits one finding per
+   (line, anchor month) through the usual append-plus-supersede chain, and a
+   dry-run mode that only counts (the calibration tool).
+
+Guards (from the review of 15 December 2026; see
+dev_notes/2026-12-16-comparative-facts-and-published-figures.md)
+----------------------------------------------------------------------
+* The window is stated with every claim. A record is "the highest in data
+  held since <month>", never an unqualified record.
+* Facts are computed on the currency the source published. Euros appear on
+  GACC lines only as labelled context: a record in euros can come from the
+  exchange rate alone.
+* Printed and computed rates are kept side by side. A comparison of rates
+  uses one basis throughout: the source's printed rates only when every month
+  in the window has one, otherwise rates computed from the stored figures.
+* Every figure is a first print (Meridian reads each month once), and the
+  finding says so.
+* A combined January-February figure is never split. In an all-months
+  comparison it is compared as its two-month mean, which can prove that a
+  later month did NOT beat it (the larger of two numbers is at least their
+  mean) but can never prove that it did; when the mean does not settle the
+  comparison the block is listed as not comparable month by month.
+* Wording is a rank or a date ("the highest since March 2021"), never a
+  z-score.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+from dataclasses import dataclass
+from datetime import date
+from typing import Any, Iterable
+
+log = logging.getLogger(__name__)
+
+METHOD = "comparative_facts_v1"
+SUBKIND = "comparative_facts"
+SOURCE_URL = "analysis://comparative_facts/v1"
+
+# ---------------------------------------------------------------------------
+# Thresholds. Each is a storage or promotion rule, not a statistical test.
+# They were set from the Eurostat and HMRC series in the bundle of
+# 16 December 2026 and are NOT yet calibrated on GACC partner series: run
+# `python scrape.py --analyse comparative-facts --facts-dry-run` to count
+# what they produce before changing them (dev note, "Calibration").
+# ---------------------------------------------------------------------------
+
+# An all-months extreme ("highest since ...") is stored once the figure is the
+# highest or lowest for at least this many months.
+MIN_STORE_SPAN_MONTHS = 12
+# ... and is eligible for the top of a page ("notable") at this span.
+NOTABLE_SPAN_MONTHS = 24
+# "The highest in the data held" is only worded as such, and only notable,
+# when the window is at least this long. Guards against a false record from a
+# short window.
+MIN_WINDOW_FOR_RECORD_MONTHS = 36
+# A same-month comparison ("the lowest October") needs this many years.
+MIN_YEARS_SAME_MONTH = 5
+# A run of rises or falls is notable from this many periods. Three was
+# tried first and made a run notable on most lines in most months of the
+# Eurostat and HMRC series (70 of 205 notable facts over twelve releases),
+# which is not rarity ...
+NOTABLE_STREAK_PERIODS = 6
+# ... and a break is notable when it ends a run at least this long.
+NOTABLE_BREAK_AFTER = 6
+# "The Nth month above X" is stored while N is at most this.
+COUNT_ABOVE_MAX_STORED = 12
+COUNT_ABOVE_NOTABLE = 3
+# A running total is notable once it reaches this share of the record year.
+RUNNING_TOTAL_NOTABLE_SHARE = 0.9
+# A two-year comparison is notable when the two one-year legs point opposite
+# ways and each is at least this large (a base effect).
+TWO_YEAR_BASE_EFFECT_LEG = 0.10
+
+
+# ---------------------------------------------------------------------------
+# Small date and formatting helpers
+# ---------------------------------------------------------------------------
+
+
+def month_add(d: date, n: int) -> date:
+    """First-of-month date `n` months after `d` (negative `n` goes back)."""
+    idx = d.year * 12 + (d.month - 1) + n
+    return date(idx // 12, idx % 12 + 1, 1)
+
+
+def months_between(earlier: date, later: date) -> int:
+    return (later.year - earlier.year) * 12 + (later.month - earlier.month)
+
+
+_MONTH_NAMES = (
+    "January", "February", "March", "April", "May", "June", "July",
+    "August", "September", "October", "November", "December",
+)
+
+
+def fmt_month(d: date) -> str:
+    """'November 2026'. Full month names: these strings are sentence copy."""
+    return f"{_MONTH_NAMES[d.month - 1]} {d.year}"
+
+
+_CURRENCY_PREFIX = {"USD": "$", "EUR": "€", "GBP": "£"}
+
+
+def fmt_money(value: float, currency: str, *, trim: bool = False) -> str:
+    """Magnitude of `value` in house style: '$117.5bn', '€1.16tn', '£6.79bn',
+    '3.05tn yuan'. Always the absolute value; the sign is carried by the
+    surrounding words (surplus/deficit, up/down). `trim` drops trailing
+    zeros, for round thresholds ('$100bn', not '$100.0bn')."""
+    n = abs(float(value))
+    if n >= 1e12:
+        num, unit = f"{n / 1e12:.2f}", "tn"
+    elif n >= 1e10:
+        num, unit = f"{n / 1e9:.1f}", "bn"
+    elif n >= 1e9:
+        num, unit = f"{n / 1e9:.2f}", "bn"
+    elif n >= 1e8:
+        num, unit = f"{n / 1e6:.0f}", "m"
+    elif n >= 1e6:
+        num, unit = f"{n / 1e6:.1f}", "m"
+    else:
+        num, unit = f"{n:,.0f}", ""
+    if trim and "." in num:
+        num = num.rstrip("0").rstrip(".")
+    body = f"{num}{unit}"
+    prefix = _CURRENCY_PREFIX.get(currency)
+    if prefix:
+        return f"{prefix}{body}"
+    if currency == "CNY":
+        return f"{body} yuan"
+    return f"{body} {currency}"
+
+
+def fmt_pct(fraction: float) -> str:
+    """Magnitude of a rate held as a fraction: 0.302 -> '30.2%'."""
+    return f"{abs(fraction) * 100:.1f}%"
+
+
+_ORDINALS = (
+    "first", "second", "third", "fourth", "fifth", "sixth", "seventh",
+    "eighth", "ninth", "tenth", "eleventh", "twelfth",
+)
+
+
+def ordinal(n: int) -> str:
+    if 1 <= n <= len(_ORDINALS):
+        return _ORDINALS[n - 1]
+    if 10 <= n % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def round_rung(value: float) -> float | None:
+    """The largest one-significant-figure number at or below |value|:
+    429.7bn -> 400bn, 117.5bn -> 100bn, 34.9bn -> 30bn. None for zero."""
+    n = abs(float(value))
+    if n <= 0 or math.isnan(n) or math.isinf(n):
+        return None
+    k = math.floor(math.log10(n))
+    step = 10.0 ** k
+    lead = math.floor(n / step + 1e-12)
+    return lead * step
+
+
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Point:
+    """One published figure.
+
+    `months` is 1 for an ordinary month. It is 2 for a combined
+    January-February figure, which is anchored on February: GACC published
+    one number for the two months in 2020 to 2025 and it is never split.
+    `derived` marks a January recovered as (January-February cumulative minus
+    February), an identity on two published figures. `printed_yoy` and
+    `printed_mom` are the source's own printed rates, as fractions."""
+
+    period: date
+    value: float
+    months: int = 1
+    obs_ids: tuple = ()
+    derived: bool = False
+    printed_yoy: float | None = None
+    printed_mom: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.period.day != 1:
+            raise ValueError(f"period must be a first-of-month date: {self.period}")
+        if self.months not in (1, 2):
+            raise ValueError(f"months must be 1 or 2: {self.months}")
+        if self.months == 2 and self.period.month != 2:
+            raise ValueError("a combined figure is anchored on February")
+
+
+@dataclass(frozen=True)
+class Wording:
+    """How a line is named in sentences.
+
+    `subject` is the noun phrase for the series ("China's exports to the
+    EU"). For `kind='balance'` a positive value is `positive_noun` and a
+    negative one `negative_noun` (China's books: surplus/deficit; the EU's
+    and the UK's books, where the balance is imports minus exports:
+    deficit/surplus)."""
+
+    subject: str
+    currency: str
+    kind: str = "flow"
+    positive_noun: str = "surplus"
+    negative_noun: str = "deficit"
+    holder: str = "first-release data held"
+    total_note: str | None = None
+
+
+class Series:
+    """Monthly points for one line in one currency.
+
+    `ytd` maps a month to the source's own published cumulative for January
+    to that month (GACC prints one in every release); where present it is
+    preferred to a sum of the months, because it is the published figure.
+    `combined_jan_feb_release` says the source's first release of a year
+    normally covers January and February together (GACC), which shapes the
+    thresholds for the next release."""
+
+    def __init__(
+        self,
+        points: Iterable[Point],
+        *,
+        kind: str = "flow",
+        ytd: dict[date, Point] | None = None,
+        combined_jan_feb_release: bool = False,
+    ) -> None:
+        if kind not in ("flow", "balance"):
+            raise ValueError(f"kind must be 'flow' or 'balance': {kind!r}")
+        pts = sorted(points, key=lambda p: p.period)
+        by_period: dict[date, Point] = {}
+        for p in pts:
+            if p.period in by_period:
+                raise ValueError(f"two points for {p.period}")
+            by_period[p.period] = p
+        for p in pts:
+            if p.months == 2 and date(p.period.year, 1, 1) in by_period:
+                raise ValueError(
+                    f"{p.period.year} has both a January figure and a "
+                    "combined January-February figure"
+                )
+        self.points = pts
+        self.by_period = by_period
+        self.kind = kind
+        self.ytd = dict(ytd or {})
+        self.combined_jan_feb_release = combined_jan_feb_release
+
+    # -- coverage -----------------------------------------------------------
+
+    def covers(self, month: date) -> bool:
+        if month in self.by_period:
+            return True
+        if month.month == 1:
+            feb = self.by_period.get(date(month.year, 2, 1))
+            return feb is not None and feb.months == 2
+        return False
+
+    def jan_feb_total(self, year: int) -> tuple[float, tuple, str] | None:
+        """January plus February of `year` as one figure: the combined
+        release where there is one, else the published cumulative to
+        February, else the sum of the two months."""
+        feb = self.by_period.get(date(year, 2, 1))
+        if feb is not None and feb.months == 2:
+            return feb.value, tuple(feb.obs_ids), "published_combined"
+        cum = self.ytd.get(date(year, 2, 1))
+        if cum is not None:
+            return cum.value, tuple(cum.obs_ids), "published_cumulative"
+        jan = self.by_period.get(date(year, 1, 1))
+        if feb is not None and jan is not None:
+            ids = tuple(sorted(set(jan.obs_ids) | set(feb.obs_ids)))
+            return jan.value + feb.value, ids, "sum_of_months"
+        return None
+
+    def comparator(self, point: Point, years_back: int = 1):
+        """The like-for-like figure `years_back` years before `point`.
+        Returns (value, period, obs_ids, how) or (None, period, (), reason)."""
+        prior_period = date(point.period.year - years_back, point.period.month, 1)
+        if point.months == 2:
+            got = self.jan_feb_total(prior_period.year)
+            if got is None:
+                return None, prior_period, (), "missing"
+            return got[0], prior_period, got[1], got[2]
+        prior = self.by_period.get(prior_period)
+        if prior is None:
+            reason = "missing"
+            if prior_period.month == 1 and self.covers(prior_period):
+                reason = "combined_release"
+            return None, prior_period, (), reason
+        if prior.months != 1:
+            return None, prior_period, (), "combined_release"
+        return prior.value, prior_period, tuple(prior.obs_ids), "published"
+
+    def cumulative(self, year: int, month: int) -> tuple[float, tuple, str] | None:
+        """January to `month` of `year`: the published cumulative where held,
+        else the sum of the months when every one of them is covered."""
+        cum = self.ytd.get(date(year, month, 1))
+        if cum is not None:
+            return cum.value, tuple(cum.obs_ids), "published_cumulative"
+        total = 0.0
+        ids: set = set()
+        m = 1
+        while m <= month:
+            p = self.by_period.get(date(year, m, 1))
+            if p is None:
+                if m == 1:
+                    feb = self.by_period.get(date(year, 2, 1))
+                    if feb is not None and feb.months == 2 and month >= 2:
+                        total += feb.value
+                        ids |= set(feb.obs_ids)
+                        m = 3
+                        continue
+                return None
+            if p.months == 2:
+                # Reached only when January was a separate point, which the
+                # constructor forbids alongside a combined figure.
+                return None
+            total += p.value
+            ids |= set(p.obs_ids)
+            m += 1
+        return total, tuple(sorted(ids)), "sum_of_months"
+
+
+@dataclass(frozen=True)
+class _Item:
+    """A comparable entry in a scan: `cmp` is the value to compare (for a
+    combined figure, its monthly mean), `value` what was published."""
+
+    period: date
+    months: int
+    cmp: float
+    value: float
+    obs_ids: tuple
+
+
+def _scan_since(earlier: list[_Item], anchor_value: float, direction: str):
+    """Walk back from the anchor to the most recent entry that beats it.
+
+    A combined January-February entry stops the scan when its monthly mean
+    already beats (or equals) the anchor: one of the two months was then at
+    least that high (or low). Otherwise it cannot be compared month by month
+    and is skipped and reported. Returns (stop, ties, skipped)."""
+    if direction == "high":
+        def beats(a: float, b: float) -> bool:
+            return a > b
+    else:
+        def beats(a: float, b: float) -> bool:
+            return a < b
+    stop = None
+    ties: list[_Item] = []
+    skipped: list[_Item] = []
+    for it in sorted(earlier, key=lambda i: i.period, reverse=True):
+        if it.months == 1:
+            if beats(it.cmp, anchor_value):
+                stop = it
+                break
+            if it.cmp == anchor_value:
+                ties.append(it)
+        else:
+            if beats(it.cmp, anchor_value) or it.cmp == anchor_value:
+                stop = it
+                break
+            skipped.append(it)
+    return stop, ties, skipped
+
+
+def _evidence(period: date, value: float, obs_ids, role: str, *, months: int = 1) -> dict:
+    return {
+        "role": role,
+        "period": period.isoformat(),
+        "months": months,
+        "value": value,
+        "obs_ids": sorted(set(obs_ids)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# The engine
+# ---------------------------------------------------------------------------
+
+
+class _Calc:
+    def __init__(self, series: Series, anchor: Point, wording: Wording) -> None:
+        self.s = series
+        self.a = anchor
+        self.w = wording
+        self.before = [p for p in series.points if p.period < anchor.period]
+        self.upto = self.before + [anchor]
+        self.first = self.upto[0].period
+        self.window_first_month = (
+            date(self.first.year, 1, 1) if self.upto[0].months == 2 else self.first
+        )
+        self.rate_basis = self._choose_rate_basis()
+        self._rates = self._rate_table()
+
+    # -- wording helpers ----------------------------------------------------
+
+    def money(self, v: float) -> str:
+        return fmt_money(v, self.w.currency)
+
+    def noun_for(self, v: float) -> str:
+        return self.w.positive_noun if v >= 0 else self.w.negative_noun
+
+    def describe(self, v: float) -> str:
+        """A value in words: '$34.9bn' for a flow, 'a surplus of $34.9bn'
+        for a balance."""
+        if self.s.kind == "balance":
+            return f"a {self.noun_for(v)} of {self.money(v)}"
+        return self.money(v)
+
+    def held_since(self) -> str:
+        return f"{self.w.holder} since {fmt_month(self.window_first_month)}"
+
+    def window_months(self) -> int:
+        return months_between(self.window_first_month, self.a.period) + 1
+
+    # -- rates --------------------------------------------------------------
+
+    def _computed_yoy(self, p: Point) -> dict | None:
+        prior, prior_period, prior_ids, how = self.s.comparator(p, 1)
+        if prior is None:
+            return {"pct": None, "abs": None, "prior_value": None,
+                    "prior_period": prior_period.isoformat(), "reason": how,
+                    "prior_obs_ids": []}
+        pct = None
+        reason = None
+        if prior == 0:
+            reason = "zero_prior"
+        elif self.s.kind == "balance" and (prior > 0) != (p.value > 0):
+            # A percentage change across a change of sign is not a
+            # meaningful number; the absolute change is given instead.
+            reason = "sign_change"
+        else:
+            pct = (p.value - prior) / abs(prior)
+        return {"pct": pct, "abs": p.value - prior, "prior_value": prior,
+                "prior_period": prior_period.isoformat(), "reason": reason,
+                "prior_how": how, "prior_obs_ids": sorted(set(prior_ids))}
+
+    def _choose_rate_basis(self) -> str:
+        """'printed' only when every point up to the anchor carries the
+        source's printed rate; one missing month and the whole comparison
+        falls back to rates computed from the stored figures."""
+        if self.s.kind != "flow":
+            return "computed"
+        if all(p.printed_yoy is not None for p in self.upto):
+            return "printed"
+        return "computed"
+
+    def _rate_table(self) -> dict[date, float | None]:
+        out: dict[date, float | None] = {}
+        for p in self.upto:
+            if self.rate_basis == "printed":
+                out[p.period] = p.printed_yoy
+            else:
+                got = self._computed_yoy(p)
+                out[p.period] = got["pct"] if got else None
+        return out
+
+    # -- blocks -------------------------------------------------------------
+
+    def level_block(self) -> dict:
+        a = self.a
+        block = {
+            "period": a.period.isoformat(),
+            "months": a.months,
+            "value": a.value,
+            "obs_ids": sorted(set(a.obs_ids)),
+            "derived": a.derived,
+            "text": self.describe(a.value),
+        }
+        if self.s.kind == "balance":
+            block["noun"] = self.noun_for(a.value)
+        return block
+
+    def mom_block(self) -> dict | None:
+        a = self.a
+        if a.months != 1:
+            return None
+        prev_period = month_add(a.period, -1)
+        prev = self.s.by_period.get(prev_period)
+        out: dict[str, Any] = {
+            "prev_period": prev_period.isoformat(),
+            "printed_pct": a.printed_mom,
+        }
+        if prev is None or prev.months != 1:
+            out.update({"prev_value": None, "abs": None, "pct": None,
+                        "reason": "combined_release" if self.s.covers(prev_period) else "missing",
+                        "prev_obs_ids": []})
+            return out
+        pct = None
+        if prev.value != 0 and not (
+            self.s.kind == "balance" and (prev.value > 0) != (a.value > 0)
+        ):
+            pct = (a.value - prev.value) / abs(prev.value)
+        out.update({"prev_value": prev.value, "abs": a.value - prev.value,
+                    "pct": pct, "prev_obs_ids": sorted(set(prev.obs_ids)),
+                    "prev_derived": prev.derived})
+        return out
+
+    def yoy_block(self) -> dict:
+        a = self.a
+        got = self._computed_yoy(a) or {}
+        got["printed_pct"] = a.printed_yoy
+        got["basis_used_for_comparisons"] = self.rate_basis
+        return got
+
+    def yoy_previous_block(self) -> dict | None:
+        """The rate one period earlier, on the same basis as the anchor's:
+        'up 30.2% after 35.2% in October'."""
+        if not self.before:
+            return None
+        prev = self.before[-1]
+        if months_between(prev.period, self.a.period) != 1:
+            return None
+        computed = self._computed_yoy(prev)
+        return {
+            "period": prev.period.isoformat(),
+            "months": prev.months,
+            "pct": computed["pct"] if computed else None,
+            "printed_pct": prev.printed_yoy,
+            "obs_ids": sorted(set(prev.obs_ids)),
+        }
+
+    def cumulative_block(self) -> dict | None:
+        a = self.a
+        cur = self.s.cumulative(a.period.year, a.period.month)
+        if cur is None:
+            return None
+        prior = self.s.cumulative(a.period.year - 1, a.period.month)
+        pct = None
+        if prior is not None and prior[0] != 0 and not (
+            self.s.kind == "balance" and (prior[0] > 0) != (cur[0] > 0)
+        ):
+            pct = (cur[0] - prior[0]) / abs(prior[0])
+        printed = None
+        pub = self.s.ytd.get(a.period)
+        if pub is not None:
+            printed = pub.printed_yoy
+        return {
+            "months": a.period.month,
+            "value": cur[0],
+            "how": cur[2],
+            "obs_ids": sorted(set(cur[1])),
+            "prior_value": prior[0] if prior else None,
+            "prior_how": prior[2] if prior else None,
+            "prior_obs_ids": sorted(set(prior[1])) if prior else [],
+            "pct": pct,
+            "printed_pct": printed,
+        }
+
+    # -- facts: extremes ----------------------------------------------------
+
+    def _missing_between(self, start_exclusive: date, end_exclusive: date) -> list[str]:
+        out = []
+        m = month_add(start_exclusive, 1)
+        while m < end_exclusive:
+            if not self.s.covers(m):
+                out.append(m.isoformat())
+            m = month_add(m, 1)
+        return out
+
+    def _extreme_words(self, direction: str) -> str:
+        if self.s.kind == "balance":
+            noun = self.noun_for(self.a.value)
+            if self.a.value >= 0:
+                adj = "largest" if direction == "high" else "smallest"
+            else:
+                adj = "largest" if direction == "low" else "smallest"
+            return f"{adj} monthly {noun}"
+        return f"{'highest' if direction == 'high' else 'lowest'} monthly figure"
+
+    def _suffixes(self, ties, skipped, missing) -> str:
+        bits = []
+        if ties:
+            bits.append(f"matching {fmt_month(ties[0].period)}")
+        if skipped:
+            years = ", ".join(str(i.period.year) for i in sorted(skipped, key=lambda i: i.period))
+            bits.append(
+                "the combined January-February figures for "
+                f"{years} cannot be compared month by month"
+            )
+        if missing:
+            n = len(missing)
+            bits.append(f"{n} month{'s' if n != 1 else ''} in between {'are' if n != 1 else 'is'} not held")
+        return ("; " + "; ".join(bits)) if bits else ""
+
+    def level_extremes(self) -> list[dict]:
+        a = self.a
+        if a.months != 1 or not self.before:
+            return []
+        items = [
+            _Item(p.period, p.months, p.value / p.months, p.value, tuple(p.obs_ids))
+            for p in self.before
+        ]
+        singles = [i for i in items if i.months == 1]
+        out = []
+        for direction in ("high", "low"):
+            stop, ties, skipped = _scan_since(items, a.value, direction)
+            window_record = stop is None
+            if window_record:
+                span = self.window_months()
+                missing = self._missing_between(month_add(self.window_first_month, -1), a.period)
+            else:
+                span = months_between(stop.period, a.period)
+                missing = self._missing_between(stop.period, a.period)
+            if span < MIN_STORE_SPAN_MONTHS:
+                continue
+            if direction == "high":
+                better = sum(1 for i in singles if i.cmp > a.value)
+            else:
+                better = sum(1 for i in singles if i.cmp < a.value)
+            runner = None
+            if singles:
+                pick = max if direction == "high" else min
+                r = pick(singles, key=lambda i: i.cmp)
+                runner = {"period": r.period.isoformat(), "value": r.value,
+                          "obs_ids": sorted(set(r.obs_ids))}
+            words = self._extreme_words(direction)
+            evidence = [_evidence(a.period, a.value, a.obs_ids, "anchor")]
+            if window_record:
+                long_enough = self.window_months() >= MIN_WINDOW_FOR_RECORD_MONTHS
+                if long_enough:
+                    text = f"the {words} in {self.held_since()}"
+                else:
+                    text = f"the {words} in the {self.window_months()} months of data held"
+                if runner is not None:
+                    label = "high" if direction == "high" else "low"
+                    if self.s.kind == "balance":
+                        text += (f"; the previous {label} was {self.describe(runner['value'])} "
+                                 f"in {fmt_month(date.fromisoformat(runner['period']))}")
+                    else:
+                        text += (f"; the previous {label} was {self.money(runner['value'])} "
+                                 f"in {fmt_month(date.fromisoformat(runner['period']))}")
+                    evidence.append(_evidence(date.fromisoformat(runner["period"]),
+                                              runner["value"], runner["obs_ids"], "previous_extreme"))
+                notable = long_enough
+            else:
+                if stop.months == 2:
+                    text = (
+                        f"the {words} since at least the combined January-February "
+                        f"{stop.period.year} figure (a monthly average of {self.describe(stop.cmp)})"
+                    )
+                else:
+                    text = f"the {words} since {fmt_month(stop.period)} ({self.describe(stop.value)})"
+                evidence.append(_evidence(stop.period, stop.value, stop.obs_ids,
+                                          "last_beaten_by", months=stop.months))
+                notable = span >= NOTABLE_SPAN_MONTHS
+            text += self._suffixes(ties, skipped, missing)
+            out.append({
+                "kind": "extreme",
+                "direction": direction,
+                "since": None if window_record else stop.period.isoformat(),
+                "since_value": None if window_record else stop.value,
+                "since_is_combined": bool(stop is not None and stop.months == 2),
+                "window_record": window_record,
+                "window_start": self.window_first_month.isoformat(),
+                "months_span": span,
+                "rarity_months": span,
+                "rank": better + 1,
+                "n_compared": len(singles) + 1,
+                "runner_up": runner,
+                "ties": [i.period.isoformat() for i in ties],
+                "not_comparable": [i.period.isoformat() for i in skipped],
+                "missing_months": missing,
+                "notable": bool(notable),
+                "text": text,
+                "evidence": evidence,
+            })
+        return out
+
+    def same_month_extremes(self) -> list[dict]:
+        """'The lowest October in data held': the anchor against the same
+        calendar month of earlier years. A combined January-February anchor
+        is compared with the January-February totals of other years."""
+        a = self.a
+        items: list[_Item] = []
+        not_comparable: list[int] = []
+        first_year = self.window_first_month.year
+        for year in range(first_year, a.period.year):
+            if a.months == 2:
+                got = self.s.jan_feb_total(year)
+                if got is None:
+                    continue
+                items.append(_Item(date(year, 2, 1), 1, got[0], got[0], got[1]))
+            else:
+                p = self.s.by_period.get(date(year, a.period.month, 1))
+                if p is None:
+                    if a.period.month == 1 and self.s.covers(date(year, 1, 1)):
+                        not_comparable.append(year)
+                    continue
+                if p.months != 1:
+                    not_comparable.append(year)
+                    continue
+                items.append(_Item(p.period, 1, p.value, p.value, tuple(p.obs_ids)))
+        n_years = len(items) + 1
+        if n_years < MIN_YEARS_SAME_MONTH:
+            return []
+        if a.months == 2:
+            name = "January-February total"
+        else:
+            name = _MONTH_NAMES[a.period.month - 1]
+        out = []
+        for direction in ("high", "low"):
+            stop, ties, _ = _scan_since(items, a.value, direction)
+            if stop is not None:
+                gap_years = a.period.year - stop.period.year
+                if gap_years < 3:
+                    continue
+            if self.s.kind == "balance":
+                noun = self.noun_for(a.value)
+                if a.value >= 0:
+                    adj = "largest" if direction == "high" else "smallest"
+                else:
+                    adj = "largest" if direction == "low" else "smallest"
+                words = f"{adj} {name} {noun}" if a.months == 1 else f"{adj} {noun} for January and February together"
+            else:
+                adj = "highest" if direction == "high" else "lowest"
+                words = f"{adj} {name}"
+            evidence = [_evidence(a.period, a.value, a.obs_ids, "anchor", months=a.months)]
+            if stop is None:
+                text = f"the {words} in {self.held_since()} ({n_years} years compared)"
+            else:
+                text = f"the {words} since {stop.period.year} ({self.describe(stop.value)})"
+                evidence.append(_evidence(stop.period, stop.value, stop.obs_ids, "last_beaten_by"))
+            if ties:
+                text += f"; matching {ties[0].period.year}"
+            if not_comparable:
+                yrs = ", ".join(str(y) for y in not_comparable)
+                text += f"; {yrs} excluded because January and February were published as one figure"
+            out.append({
+                "kind": "same_month_extreme",
+                "direction": direction,
+                "since_year": None if stop is None else stop.period.year,
+                "since_value": None if stop is None else stop.value,
+                "window_record": stop is None,
+                "years_compared": n_years,
+                "not_comparable_years": not_comparable,
+                "rarity_months": 12 * (n_years if stop is None else a.period.year - stop.period.year),
+                "notable": stop is None,
+                "text": text,
+                "evidence": evidence,
+            })
+        return out
+
+    def rate_extremes(self) -> list[dict]:
+        """'The fastest growth since May 2021', on one rate basis throughout.
+        Flows only: a growth rate of a balance is not a stable quantity."""
+        if self.s.kind != "flow":
+            return []
+        a = self.a
+        if a.months != 1:
+            # A combined figure's rate sits between its two months' rates,
+            # so "the fastest since" is not a clean claim for it.
+            return []
+        r = self._rates.get(a.period)
+        if r is None:
+            return []
+        items = []
+        for p in self.before:
+            pr = self._rates.get(p.period)
+            if pr is None:
+                continue
+            items.append(_Item(p.period, p.months, pr, pr, tuple(p.obs_ids)))
+        if not items:
+            return []
+        first_rate_period = min(i.period for i in items)
+        rate_window = months_between(first_rate_period, a.period) + 1
+        out = []
+        for direction in ("high", "low"):
+            stop, ties, _skipped = _scan_since(
+                # A combined figure's rate is a weighted mean of its two
+                # months' rates (weights: the positive year-earlier values),
+                # so the same mean rule applies; `cmp` is the rate itself.
+                items, r, direction,
+            )
+            window_record = stop is None
+            span = rate_window if window_record else months_between(stop.period, a.period)
+            if span < MIN_STORE_SPAN_MONTHS:
+                continue
+            if direction == "high":
+                words = "fastest year-on-year growth" if r > 0 else "smallest year-on-year fall"
+            else:
+                words = "steepest year-on-year fall" if r < 0 else "slowest year-on-year growth"
+            basis_words = (
+                "on the source's printed rates" if self.rate_basis == "printed"
+                else "on rates computed from the stored first-release figures"
+            )
+            evidence = [_evidence(a.period, a.value, a.obs_ids, "anchor", months=a.months)]
+            if window_record:
+                long_enough = rate_window >= MIN_WINDOW_FOR_RECORD_MONTHS
+                text = (
+                    f"the {words} in rates held since {fmt_month(first_rate_period)} "
+                    f"({basis_words})"
+                    if long_enough else
+                    f"the {words} in the {rate_window} months of rates held ({basis_words})"
+                )
+                notable = long_enough
+            else:
+                moved = "up" if stop.cmp >= 0 else "down"
+                if stop.months == 2:
+                    when = f"the combined January-February {stop.period.year} figure"
+                else:
+                    when = fmt_month(stop.period)
+                text = f"the {words} since {when} ({moved} {fmt_pct(stop.cmp)}, {basis_words})"
+                evidence.append(_evidence(stop.period, stop.value, stop.obs_ids,
+                                          "last_beaten_by", months=stop.months))
+                notable = span >= NOTABLE_SPAN_MONTHS
+            if ties:
+                text += f"; matching {fmt_month(ties[0].period)}"
+            out.append({
+                "kind": "rate_extreme",
+                "direction": direction,
+                "rate": r,
+                "rate_basis": self.rate_basis,
+                "since": None if window_record else stop.period.isoformat(),
+                "since_rate": None if window_record else stop.cmp,
+                "window_record": window_record,
+                "window_start": first_rate_period.isoformat(),
+                "months_span": span,
+                "rarity_months": span,
+                "ties": [i.period.isoformat() for i in ties],
+                "notable": bool(notable),
+                "text": text,
+                "evidence": evidence,
+            })
+        return out
+
+    # -- facts: streaks -----------------------------------------------------
+
+    def _runs(self, signs: list[tuple[Point, int | None]]):
+        """`signs` newest first. Returns (run, previous_run), each a dict or
+        None: the run that includes the anchor and the one before it."""
+        def take(start: int):
+            if start >= len(signs):
+                return None, start
+            p0, s0 = signs[start]
+            if not s0:
+                return None, start
+            periods, months = 0, 0
+            i = start
+            truncated = False
+            started = p0.period
+            expected = p0.period
+            while i < len(signs):
+                p, s = signs[i]
+                if p.period != expected:
+                    truncated = True
+                    break
+                if s is None:
+                    truncated = True
+                    break
+                if s != s0:
+                    break
+                periods += 1
+                months += p.months
+                started = p.period
+                expected = month_add(p.period, -p.months)
+                i += 1
+            else:
+                truncated = True
+            return {"sign": s0, "periods": periods, "months": months,
+                    "truncated": truncated, "started": started.isoformat()}, i
+        run, nxt = take(0)
+        if run is None:
+            return None, None
+        prev, _ = take(nxt) if not run["truncated"] else (None, nxt)
+        return run, prev
+
+    def streak_facts(self) -> list[dict]:
+        a = self.a
+        newest_first = list(reversed(self.upto))
+        if self.s.kind == "flow":
+            signs = []
+            for p in newest_first:
+                r = self._rates.get(p.period)
+                signs.append((p, None if r is None else (1 if r > 0 else (-1 if r < 0 else 0))))
+            run, prev = self._runs(signs)
+            if run is None:
+                return []
+            up, down = "rise", "fall"
+            word = up if run["sign"] > 0 else down
+            all_single = run["months"] == run["periods"]
+            evidence = [_evidence(a.period, a.value, a.obs_ids, "anchor", months=a.months)]
+            if run["periods"] >= 2:
+                least = "at least " if run["truncated"] else ""
+                unit = "monthly " if all_single else ""
+                text = (f"{least}the {ordinal(run['periods'])} consecutive {unit}{word} "
+                        "on a year earlier")
+                if not all_single:
+                    text += f" (covering {run['months']} months, with January and February published together)"
+                return [{
+                    "kind": "streak", "state": "run", "direction": word,
+                    "periods": run["periods"], "months": run["months"],
+                    "truncated": run["truncated"], "started": run["started"],
+                    "rate_basis": self.rate_basis,
+                    "rarity_months": run["months"],
+                    "notable": run["periods"] >= NOTABLE_STREAK_PERIODS,
+                    "text": text, "evidence": evidence,
+                }]
+            if prev is not None and prev["periods"] >= 2:
+                prev_word = (up if prev["sign"] > 0 else down) + "s"
+                least = "at least " if prev["truncated"] else ""
+                text = (f"the first {word} on a year earlier after {least}"
+                        f"{prev['periods']} consecutive {prev_word}")
+                if prev["months"] != prev["periods"]:
+                    text += f" (covering {prev['months']} months)"
+                return [{
+                    "kind": "streak", "state": "break", "direction": word,
+                    "periods": 1, "months": a.months,
+                    "previous_run": prev, "rate_basis": self.rate_basis,
+                    "rarity_months": prev["months"],
+                    "notable": prev["periods"] >= NOTABLE_BREAK_AFTER,
+                    "text": text, "evidence": evidence,
+                }]
+            return []
+        # Balance: runs of the same sign (a surplus or a deficit), reported
+        # only when the sign has changed within the window.
+        signs = [(p, 1 if p.value > 0 else (-1 if p.value < 0 else 0)) for p in newest_first]
+        run, prev = self._runs(signs)
+        if run is None or prev is None or run["periods"] > 12:
+            return []
+        noun = self.w.positive_noun if run["sign"] > 0 else self.w.negative_noun
+        prev_noun = self.w.positive_noun if prev["sign"] > 0 else self.w.negative_noun
+        evidence = [_evidence(a.period, a.value, a.obs_ids, "anchor", months=a.months)]
+        if run["periods"] == 1:
+            least = "at least " if prev["truncated"] else ""
+            plural = "es" if prev_noun.endswith("s") else "s"
+            text = (f"the first {noun} after {least}{prev['periods']} consecutive "
+                    f"{prev_noun}{plural if prev['periods'] != 1 else ''}")
+            notable = prev["periods"] >= NOTABLE_BREAK_AFTER
+            rarity = prev["months"]
+        else:
+            text = f"the {ordinal(run['periods'])} consecutive monthly {noun}"
+            notable = run["periods"] >= NOTABLE_STREAK_PERIODS
+            rarity = run["months"]
+        return [{
+            "kind": "streak", "state": "break" if run["periods"] == 1 else "run",
+            "direction": noun, "periods": run["periods"], "months": run["months"],
+            "previous_run": prev, "rarity_months": rarity,
+            "notable": bool(notable), "text": text, "evidence": evidence,
+        }]
+
+    # -- facts: counts, two-year, running total -----------------------------
+
+    def count_above_fact(self) -> list[dict]:
+        a = self.a
+        if a.months != 1 or a.value == 0:
+            return []
+        rung = round_rung(a.value)
+        if rung is None:
+            return []
+        sign = 1 if a.value > 0 else -1
+        singles = [p for p in self.upto if p.months == 1]
+        hits = [p for p in singles if (p.value * sign) >= rung]
+        blocks = [p for p in self.upto if p.months == 2]
+        count = len(hits)
+        if count > COUNT_ABOVE_MAX_STORED:
+            return []
+        in_year = [p for p in hits if p.period.year == a.period.year]
+        earlier_hits = [p for p in hits if p.period < a.period]
+        rung_words = fmt_money(rung, self.w.currency, trim=True)
+        if self.s.kind == "balance":
+            what = f"monthly {self.noun_for(a.value)} above {rung_words}"
+        else:
+            what = f"month above {rung_words}"
+        text = f"the {ordinal(count)} {what} in {self.held_since()}"
+        if count > 1 and len(in_year) != count:
+            text += f", and the {ordinal(len(in_year))} in {a.period.year}"
+        if blocks:
+            text += "; combined January-February figures are not counted"
+        evidence = [_evidence(a.period, a.value, a.obs_ids, "anchor")]
+        for p in earlier_hits[-3:]:
+            evidence.append(_evidence(p.period, p.value, p.obs_ids, "earlier_occasion"))
+        return [{
+            "kind": "count_above",
+            "threshold": rung * sign,
+            "count": count,
+            "count_in_year": len(in_year),
+            "occasions": [p.period.isoformat() for p in hits],
+            "blocks_not_counted": [p.period.isoformat() for p in blocks],
+            "rarity_months": self.window_months() // max(count, 1),
+            "notable": count <= COUNT_ABOVE_NOTABLE,
+            "text": text,
+            "evidence": evidence,
+        }]
+
+    def two_year_block(self) -> dict | None:
+        a = self.a
+        if self.s.kind != "flow":
+            return None
+        p12, per12, ids12, _ = self.s.comparator(a, 1)
+        p24, per24, ids24, _ = self.s.comparator(a, 2)
+        if p12 is None or p24 is None or p12 <= 0 or p24 <= 0:
+            return None
+        return {
+            "prior_period": per24.isoformat(),
+            "prior_value": p24,
+            "prior_obs_ids": sorted(set(ids24)),
+            "middle_period": per12.isoformat(),
+            "middle_value": p12,
+            "middle_obs_ids": sorted(set(ids12)),
+            "pct": (a.value - p24) / p24,
+            "leg_now_pct": (a.value - p12) / p12,
+            "leg_prior_pct": (p12 - p24) / p24,
+        }
+
+    def two_year_fact(self, block: dict | None) -> list[dict]:
+        if block is None:
+            return []
+        now, prior, both = block["leg_now_pct"], block["leg_prior_pct"], block["pct"]
+        up_now = "up" if now >= 0 else "down"
+        prior_word = "rise" if prior >= 0 else "fall"
+        if abs(both) < 0.005:
+            tail = "level with two years earlier"
+        else:
+            tail = f"{fmt_pct(both)} {'above' if both > 0 else 'below'} the level of two years earlier"
+        text = (f"{up_now} {fmt_pct(now)} on a year earlier after a {fmt_pct(prior)} "
+                f"{prior_word} the year before: {tail}")
+        base_effect = (
+            (now > 0) != (prior > 0)
+            and abs(now) >= TWO_YEAR_BASE_EFFECT_LEG
+            and abs(prior) >= TWO_YEAR_BASE_EFFECT_LEG
+        )
+        a = self.a
+        return [{
+            "kind": "two_year",
+            "pct": both, "leg_now_pct": now, "leg_prior_pct": prior,
+            "base_effect": bool(base_effect),
+            "rarity_months": 0,
+            "notable": bool(base_effect),
+            "text": text,
+            "evidence": [
+                _evidence(a.period, a.value, a.obs_ids, "anchor", months=a.months),
+                _evidence(date.fromisoformat(block["middle_period"]), block["middle_value"],
+                          block["middle_obs_ids"], "year_earlier", months=a.months),
+                _evidence(date.fromisoformat(block["prior_period"]), block["prior_value"],
+                          block["prior_obs_ids"], "two_years_earlier", months=a.months),
+            ],
+        }]
+
+    def running_total(self) -> dict | None:
+        """January to the anchor month against complete earlier years."""
+        a = self.a
+        cur = self.s.cumulative(a.period.year, a.period.month)
+        if cur is None:
+            return None
+        full: dict[int, tuple[float, tuple, str]] = {}
+        same: dict[int, tuple[float, tuple, str]] = {}
+        for year in range(self.window_first_month.year, a.period.year):
+            got = self.s.cumulative(year, 12)
+            if got is not None:
+                full[year] = got
+            sp = self.s.cumulative(year, a.period.month)
+            if sp is not None:
+                same[year] = sp
+        positive = cur[0] >= 0
+        pick = max if positive else min
+        out: dict[str, Any] = {
+            "year": a.period.year,
+            "months": a.period.month,
+            "value": cur[0],
+            "how": cur[2],
+            "obs_ids": sorted(set(cur[1])),
+            "full_years": {str(y): v[0] for y, v in sorted(full.items())},
+            "same_period": {str(y): v[0] for y, v in sorted(same.items())},
+        }
+        if same:
+            if positive:
+                better = sum(1 for v in same.values() if v[0] > cur[0])
+            else:
+                better = sum(1 for v in same.values() if v[0] < cur[0])
+            out["same_period_rank"] = better + 1
+            out["same_period_years"] = len(same) + 1
+        if full:
+            rec_year = pick(full, key=lambda y: full[y][0])
+            rec = full[rec_year]
+            exceeded = cur[0] > rec[0] if positive else cur[0] < rec[0]
+            out.update({
+                "record_year": rec_year,
+                "record_value": rec[0],
+                "record_how": rec[2],
+                "record_obs_ids": sorted(set(rec[1])),
+                "share_of_record": (cur[0] / rec[0]) if rec[0] else None,
+                "needed": rec[0] - cur[0],
+                "months_left": 12 - a.period.month,
+                "exceeded": bool(exceeded),
+            })
+            if a.period.month == 12:
+                if positive:
+                    better = sum(1 for v in full.values() if v[0] > cur[0])
+                else:
+                    better = sum(1 for v in full.values() if v[0] < cur[0])
+                out["full_year_rank"] = better + 1
+                out["full_years_compared"] = len(full) + 1
+            else:
+                # What the same remaining months came to a year earlier: the
+                # yardstick that makes "needs more than X" readable.
+                last_full = full.get(a.period.year - 1)
+                last_same = same.get(a.period.year - 1)
+                if last_full is not None and last_same is not None:
+                    out["remaining_months_last_year"] = last_full[0] - last_same[0]
+        return out
+
+    def running_total_fact(self, rt: dict | None) -> list[dict]:
+        if rt is None or "record_year" not in rt:
+            return []
+        a = self.a
+        cur = rt["value"]
+        rec = rt["record_value"]
+        year = rt["year"]
+        if (rec > 0) != (cur > 0):
+            # A surplus so far against record years of deficit (or the
+            # reverse): there is no like-for-like record to measure against.
+            return []
+        if self.s.kind == "balance":
+            noun = self.noun_for(cur)
+            thing = f"a {noun} of {self.money(cur)}"
+            rec_words = f"the full-year record {noun} of {self.money(rec)} in {rt['record_year']}"
+            biggest = "largest"
+        else:
+            thing = self.money(cur)
+            rec_words = f"the full-year record of {self.money(rec)} in {rt['record_year']}"
+            biggest = "highest"
+        note = f" ({self.w.total_note})" if self.w.total_note else ""
+        span = "January" if a.period.month == 1 else f"January to {_MONTH_NAMES[a.period.month - 1]}"
+        if a.period.month == 12:
+            rank = rt.get("full_year_rank", 1)
+            n = rt.get("full_years_compared", 1)
+            if rank == 1:
+                text = (f"{thing} for {year}, the {biggest} full-year total in "
+                        f"{self.w.holder} since {self.window_first_month.year}, "
+                        f"above {self.money(rec)} in {rt['record_year']}{note}")
+            else:
+                text = (f"{thing} for {year}, the {ordinal(rank)}-{biggest} full-year total "
+                        f"of the {n} years held; the record is {self.money(rec)} "
+                        f"in {rt['record_year']}{note}")
+            notable = True
+        elif rt["exceeded"]:
+            text = (f"{thing} for {span} {year}, already above {rec_words}{note}")
+            notable = True
+        else:
+            share = rt.get("share_of_record") or 0.0
+            left = rt["months_left"]
+            need = self.money(rt["needed"])
+            if left == 1:
+                tail = f"December needs more than {need} to pass it"
+            else:
+                tail = f"the remaining {left} months need more than {need} between them to pass it"
+            last = rt.get("remaining_months_last_year")
+            if last is not None:
+                when = f"December {year - 1}" if left == 1 else f"the same months of {year - 1}"
+                tail += f", against {self.money(last)} in {when}"
+            text = (f"{thing} for {span} {year}, {share * 100:.0f}% of {rec_words}; {tail}{note}")
+            notable = share >= RUNNING_TOTAL_NOTABLE_SHARE
+        evidence = [
+            _evidence(a.period, cur, rt["obs_ids"], "cumulative_to_anchor", months=a.period.month),
+            _evidence(date(rt["record_year"], 12, 1), rec, rt["record_obs_ids"],
+                      "record_full_year", months=12),
+        ]
+        return [{
+            "kind": "running_total",
+            "value": cur,
+            "record_year": rt["record_year"],
+            "record_value": rec,
+            "share_of_record": rt.get("share_of_record"),
+            "needed": rt["needed"],
+            "months_left": rt["months_left"],
+            "remaining_months_last_year": rt.get("remaining_months_last_year"),
+            "exceeded": rt["exceeded"],
+            "full_year_rank": rt.get("full_year_rank"),
+            "how": rt["how"],
+            "rarity_months": 0,
+            "notable": bool(notable),
+            "text": text,
+            "evidence": evidence,
+        }]
+
+    # -- February: the two months together ----------------------------------
+
+    def jan_feb_block(self) -> dict | None:
+        """On a single-month February anchor, January and February together,
+        which is the comparison that survives the moving Lunar New Year."""
+        a = self.a
+        if a.months != 1 or a.period.month != 2:
+            return None
+        cur = self.s.jan_feb_total(a.period.year)
+        if cur is None:
+            return None
+        prior = self.s.jan_feb_total(a.period.year - 1)
+        pct = None
+        if prior is not None and prior[0] != 0 and not (
+            self.s.kind == "balance" and (prior[0] > 0) != (cur[0] > 0)
+        ):
+            pct = (cur[0] - prior[0]) / abs(prior[0])
+        text = f"January and February together: {self.describe(cur[0])}"
+        if pct is not None:
+            text += f", {'up' if pct >= 0 else 'down'} {fmt_pct(pct)} on a year earlier"
+        return {
+            "value": cur[0], "how": cur[2], "obs_ids": sorted(set(cur[1])),
+            "prior_value": prior[0] if prior else None,
+            "prior_how": prior[2] if prior else None,
+            "prior_obs_ids": sorted(set(prior[1])) if prior else [],
+            "pct": pct,
+            "text": text,
+        }
+
+    # -- thresholds for the next release ------------------------------------
+
+    def _beyond(self, value: float, direction: str, scope: str) -> str:
+        """'above €61.1bn would be the highest monthly figure' or, for a
+        balance, 'a deficit above €42.2bn would be the largest monthly
+        deficit'. `scope` is 'monthly' or a month name ('November')."""
+        money = self.money(value)
+        if self.s.kind != "balance":
+            adj = "highest" if direction == "high" else "lowest"
+            side = "above" if direction == "high" else "below"
+            what = "monthly figure" if scope == "monthly" else scope
+            return f"{side} {money} would be the {adj} {what}"
+        noun = self.noun_for(value)
+        # Beyond the highest value: a bigger positive balance, or a smaller
+        # negative one. Beyond the lowest: the reverse.
+        bigger = (direction == "high") == (value >= 0)
+        side, adj = ("above", "largest") if bigger else ("below", "smallest")
+        what = f"monthly {noun}" if scope == "monthly" else f"{scope} {noun}"
+        return f"a {noun} {side} {money} would be the {adj} {what}"
+
+    def next_release(self, rt: dict | None) -> dict:
+        """What the next figure would have to be to set each kind of record.
+        Thresholds, not forecasts: they say nothing about what is likely."""
+        a = self.a
+        nxt = month_add(a.period, 1)
+        thresholds: list[dict] = []
+        singles = [p for p in self.upto if p.months == 1]
+        held = self.held_since()
+        if self.s.combined_jan_feb_release and nxt.month == 1:
+            target = date(nxt.year, 2, 1)
+            totals = {}
+            for year in range(self.window_first_month.year, nxt.year):
+                got = self.s.jan_feb_total(year)
+                if got is not None:
+                    totals[year] = got
+            out = {
+                "period": target.isoformat(), "months": 2, "shape": "jan_feb_combined",
+                "shape_note": (
+                    "The first figures of the year normally cover January and "
+                    "February together, so these thresholds are for the two "
+                    "months combined."
+                ),
+                "thresholds": thresholds,
+            }
+            if len(totals) + 1 >= MIN_YEARS_SAME_MONTH:
+                hi_year = max(totals, key=lambda y: totals[y][0])
+                lo_year = min(totals, key=lambda y: totals[y][0])
+                thresholds.append({
+                    "kind": "record_high", "value": totals[hi_year][0],
+                    "text": (f"above {self.describe(totals[hi_year][0])} would be the highest "
+                             f"January-February total in {held} (the {hi_year} figure)"),
+                    "obs_ids": sorted(set(totals[hi_year][1])),
+                })
+                thresholds.append({
+                    "kind": "record_low", "value": totals[lo_year][0],
+                    "text": (f"below {self.describe(totals[lo_year][0])} would be the lowest "
+                             f"January-February total in {held} (the {lo_year} figure)"),
+                    "obs_ids": sorted(set(totals[lo_year][1])),
+                })
+            prior = totals.get(nxt.year - 1)
+            if prior is not None and self.s.kind == "flow":
+                thresholds.append({
+                    "kind": "yoy_sign", "value": prior[0],
+                    "text": (f"above {self.money(prior[0])} would be a rise on January and "
+                             f"February {nxt.year - 1} together; below it, a fall"),
+                    "obs_ids": sorted(set(prior[1])),
+                })
+                before = totals.get(nxt.year - 2)
+                if before is not None and before[0] > 0:
+                    base = (prior[0] - before[0]) / before[0]
+                    thresholds.append({
+                        "kind": "base_effect", "pct": base,
+                        "text": (f"the comparison period, January and February {nxt.year - 1}, "
+                                 f"was itself {'up' if base >= 0 else 'down'} {fmt_pct(base)} "
+                                 "on a year earlier"),
+                        "obs_ids": sorted(set(prior[1]) | set(before[1])),
+                    })
+            return out
+
+        out = {"period": nxt.isoformat(), "months": 1, "shape": "single",
+               "shape_note": None, "thresholds": thresholds}
+        name = _MONTH_NAMES[nxt.month - 1]
+        if singles and self.window_months() >= MIN_WINDOW_FOR_RECORD_MONTHS:
+            hi = max(singles, key=lambda p: p.value)
+            lo = min(singles, key=lambda p: p.value)
+            thresholds.append({
+                "kind": "record_high", "value": hi.value,
+                "text": (f"{self._beyond(hi.value, 'high', 'monthly')} in {held} "
+                         f"(the {fmt_month(hi.period)} figure)"),
+                "obs_ids": sorted(set(hi.obs_ids)),
+            })
+            thresholds.append({
+                "kind": "record_low", "value": lo.value,
+                "text": (f"{self._beyond(lo.value, 'low', 'monthly')} in {held} "
+                         f"(the {fmt_month(lo.period)} figure)"),
+                "obs_ids": sorted(set(lo.obs_ids)),
+            })
+        same = [p for p in singles if p.period.month == nxt.month]
+        if len(same) + 1 >= MIN_YEARS_SAME_MONTH:
+            hi = max(same, key=lambda p: p.value)
+            lo = min(same, key=lambda p: p.value)
+            thresholds.append({
+                "kind": "same_month_high", "value": hi.value,
+                "text": (f"{self._beyond(hi.value, 'high', name)} in "
+                         f"{held} (the {hi.period.year} figure)"),
+                "obs_ids": sorted(set(hi.obs_ids)),
+            })
+            thresholds.append({
+                "kind": "same_month_low", "value": lo.value,
+                "text": (f"{self._beyond(lo.value, 'low', name)} in "
+                         f"{held} (the {lo.period.year} figure)"),
+                "obs_ids": sorted(set(lo.obs_ids)),
+            })
+        prior = self.s.by_period.get(month_add(nxt, -12))
+        if prior is not None and prior.months == 1 and self.s.kind == "flow":
+            text = (f"above {self.money(prior.value)} would be a rise on "
+                    f"{fmt_month(prior.period)}; below it, a fall")
+            facts = self.streak_facts()
+            if facts:
+                f0 = facts[0]
+                if f0["state"] == "run":
+                    n = f0["periods"]
+                    same_word, other_word = f0["direction"], ("fall" if f0["direction"] == "rise" else "rise")
+                    text += (f". A {same_word} would be the {ordinal(n + 1)} in a row; "
+                             f"a {other_word} would be the first after {n} consecutive {same_word}s")
+            thresholds.append({
+                "kind": "yoy_sign", "value": prior.value, "text": text,
+                "obs_ids": sorted(set(prior.obs_ids)),
+            })
+            before = self.s.by_period.get(month_add(nxt, -24))
+            if before is not None and before.months == 1 and before.value > 0:
+                base = (prior.value - before.value) / before.value
+                thresholds.append({
+                    "kind": "base_effect", "pct": base,
+                    "text": (f"the comparison month, {fmt_month(prior.period)}, was itself "
+                             f"{'up' if base >= 0 else 'down'} {fmt_pct(base)} on a year earlier"),
+                    "obs_ids": sorted(set(prior.obs_ids) | set(before.obs_ids)),
+                })
+            rates = [(p, self._rates.get(p.period)) for p in self.upto]
+            rates = [(p, r) for p, r in rates if r is not None]
+            if rates and months_between(rates[0][0].period, a.period) + 1 >= MIN_WINDOW_FOR_RECORD_MONTHS:
+                top_p, top_r = max(rates, key=lambda pr: pr[1])
+                if top_r > 0:
+                    thresholds.append({
+                        "kind": "rate_record_high", "pct": top_r,
+                        "value": prior.value * (1 + top_r),
+                        "text": (f"growth above {fmt_pct(top_r)} (a figure above about "
+                                 f"{self.money(prior.value * (1 + top_r))}) would be the fastest "
+                                 f"in rates held since {fmt_month(rates[0][0].period)}"),
+                        "obs_ids": sorted(set(top_p.obs_ids)),
+                    })
+        if (rt is not None and "record_year" in rt and nxt.year == a.period.year
+                and (rt["record_value"] > 0) == (rt["value"] > 0)):
+            rec_words = f"record of {self.money(rt['record_value'])} in {rt['record_year']}"
+            if self.s.kind == "balance":
+                rec_words = (f"record {self.noun_for(rt['record_value'])} of "
+                             f"{self.money(rt['record_value'])} in {rt['record_year']}")
+            if rt["exceeded"]:
+                thresholds.append({
+                    "kind": "record_year_passed", "value": None,
+                    "text": (f"the {a.period.year} running total is already above the "
+                             f"full-year {rec_words}"),
+                    "obs_ids": rt["record_obs_ids"],
+                })
+            elif rt["months_left"] == 1:
+                thresholds.append({
+                    "kind": "record_year", "value": rt["needed"],
+                    "text": (f"above {self.money(rt['needed'])} would take the {a.period.year} "
+                             f"total past the full-year {rec_words}"),
+                    "obs_ids": rt["record_obs_ids"],
+                })
+            else:
+                thresholds.append({
+                    "kind": "record_year_remaining", "value": rt["needed"],
+                    "text": (f"the {a.period.year} total passes the full-year "
+                             f"{rec_words} once the remaining {rt['months_left']} months add "
+                             f"more than {self.money(rt['needed'])}"),
+                    "obs_ids": rt["record_obs_ids"],
+                })
+        return out
+
+    # -- window -------------------------------------------------------------
+
+    def window_block(self) -> dict:
+        blocks = [p.period.year for p in self.upto if p.months == 2]
+        derived = [p.period.isoformat() for p in self.upto if p.derived]
+        missing = self._missing_between(month_add(self.window_first_month, -1), self.a.period)
+        statement = (
+            f"Compared against {self.w.holder} from {fmt_month(self.window_first_month)} "
+            f"to {fmt_month(self.a.period)} ({self.window_months()} months). Earlier figures "
+            "are not held, so the highest or lowest \"in data held\" is not an all-time record."
+        )
+        if blocks:
+            statement += (
+                " January and February were published as one combined figure in "
+                + ", ".join(str(y) for y in blocks)
+                + "; those figures are compared as two-month totals, never split."
+            )
+        if missing:
+            statement += f" {len(missing)} month(s) in the window are not held."
+        return {
+            "start": self.window_first_month.isoformat(),
+            "end": self.a.period.isoformat(),
+            "months": self.window_months(),
+            "n_points": len(self.upto),
+            "combined_jan_feb_years": blocks,
+            "derived_months": derived,
+            "missing_months": missing,
+            "statement": statement,
+        }
+
+    def run(self) -> dict:
+        two_year = self.two_year_block()
+        rt = self.running_total()
+        facts: list[dict] = []
+        facts += self.level_extremes()
+        facts += self.same_month_extremes()
+        facts += self.rate_extremes()
+        facts += self.streak_facts()
+        facts += self.count_above_fact()
+        facts += self.two_year_fact(two_year)
+        facts += self.running_total_fact(rt)
+        # A same-month extreme adds nothing next to a notable all-months
+        # extreme in the same direction; keep it stored, do not promote it.
+        strong = {f["direction"] for f in facts if f["kind"] == "extreme" and f["notable"]}
+        for f in facts:
+            if f["kind"] == "same_month_extreme" and f["direction"] in strong:
+                f["notable"] = False
+                f["redundant_with"] = "extreme"
+        return {
+            "currency": self.w.currency,
+            "kind": self.s.kind,
+            "rate_basis": self.rate_basis,
+            "level": self.level_block(),
+            "changes": {
+                "mom": self.mom_block(),
+                "yoy": self.yoy_block(),
+                "yoy_previous": self.yoy_previous_block(),
+                "two_year": two_year,
+                "cumulative": self.cumulative_block(),
+            },
+            "jan_feb": self.jan_feb_block(),
+            "running_total": rt,
+            "facts": facts,
+            "next_release": self.next_release(rt),
+            "window": self.window_block(),
+            "series": [
+                {"period": p.period.isoformat(), "value": p.value,
+                 "months": p.months, "derived": p.derived}
+                for p in self.upto
+            ],
+        }
+
+
+def compute_basis(series: Series, anchor: date, wording: Wording) -> dict | None:
+    """Every comparative fact for `series` at `anchor`, in the series' own
+    currency. None when the series has no figure for the anchor month."""
+    pt = series.by_period.get(anchor)
+    if pt is None:
+        return None
+    return _Calc(series, pt, wording).run()
+
+
+def facts_digest(bases: dict[str, dict]) -> str:
+    """A stable digest of every fact's claim (not its wording), used in the
+    finding's value signature so a changed claim supersedes the finding."""
+    claims = []
+    for ccy in sorted(bases):
+        for f in bases[ccy].get("facts", []):
+            claims.append({
+                "ccy": ccy,
+                "kind": f.get("kind"),
+                "direction": f.get("direction"),
+                "state": f.get("state"),
+                "since": f.get("since") or f.get("since_year"),
+                "window_record": f.get("window_record"),
+                "periods": f.get("periods"),
+                "count": f.get("count"),
+                "threshold": f.get("threshold"),
+                "record_year": f.get("record_year"),
+                "exceeded": f.get("exceeded"),
+                "full_year_rank": f.get("full_year_rank"),
+                "notable": f.get("notable"),
+            })
+    blob = json.dumps(claims, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
+
+
+# ===========================================================================
+# Lines: the series that get a set of facts
+# ===========================================================================
+#
+# Everything below reads the database. Imports of the analyser module are
+# local to the functions so the engine above stays importable on its own.
+
+# Promotion: a line reaches the "unusual this month" list on a page only when
+# the partner's trade is above this floor (twelve months of exports plus
+# imports, in euros at ECB monthly averages). Carried over from the previous
+# standout rule; NOT yet calibrated on GACC partner series.
+VALUE_FLOOR_EUR_12M = 10e9
+
+# Lines with a fixed place at the top of a page, whatever they did.
+FIXED_PLACES = ("world", "eu", "uk", "us")
+
+# Hong Kong and Macao are entrepot rows on GACC's partner table: most of what
+# China "exports" to them moves on elsewhere. They keep their facts but are
+# never candidates for the standout.
+ENTREPOT_ISO2 = ("HK", "MO")
+
+# GACC changed some partner labels over time. A label listed here is read as
+# an older spelling of the line named by the key. Only spellings confirmed in
+# stored data are listed (the United States pair is the one
+# report_builder._PARTNER_CHART_REGIONS already unions).
+GACC_LABEL_HISTORY: dict[str, tuple[str, ...]] = {
+    "United States (US)": ("United States",),
+}
+
+# GACC: "From February 1, 2020, the EU trade value does not include UK data,
+# with adjustment made in year-on-year data thereof." 2019 EU rows include
+# the UK and the combined January-February 2020 figure straddles the change,
+# so the first clean month is March 2020 and the first clean calendar-year
+# cumulative is 2021.
+GACC_EU_FIRST_CLEAN_MONTH = date(2020, 3, 1)
+GACC_EU_FIRST_CLEAN_CUMULATIVE = date(2021, 1, 1)
+
+# How much two renderings of the same GACC figure may differ through rounding:
+# the headline table prints 100 million units to one decimal (half a unit is
+# 5 million), the partner table prints millions.
+GACC_SECTION1_ROUNDING = 6e6
+
+# Lists of observation ids longer than this are kept on the finding's
+# observation_ids column but not repeated inside the detail JSON (an HMRC
+# month is several thousand CN8 rows).
+EVIDENCE_IDS_INLINE_MAX = 200
+
+_GACC_SUBJECT_NAMES = {
+    "European Union": "the EU",
+    "United States (US)": "the US",
+    "United Kingdom (UK)": "the UK",
+    "Hong Kong, China": "Hong Kong",
+    "Taiwan, China": "Taiwan",
+    "R. O. Korea": "South Korea",
+    "Russian Federation": "Russia",
+    "Regional Comprehensive Economic Partnership": "RCEP members",
+    "Jointly build the countries along Belt and Road Routes": "Belt and Road countries",
+    "Netherlands": "the Netherlands",
+    "Philippines": "the Philippines",
+}
+
+
+@dataclass
+class Line:
+    """One series to compute facts for, in one or more published currencies."""
+
+    key: str                      # stable identity, e.g. 'gacc:agg:eu_bloc:export'
+    family: str                   # 'gacc' | 'eurostat' | 'hmrc'
+    flow: str                     # 'export' | 'import' | 'balance'
+    subject: str
+    entity: dict
+    bases: dict                   # currency -> Series
+    wordings: dict                # currency -> Wording
+    primary_order: tuple
+    anchors: list                 # months with a published (not derived) figure
+    fixed_place: str | None = None
+    entrepot: bool = False
+    notes: list | None = None
+    caveat_codes: list | None = None
+    printed_checks: dict | None = None    # (currency, period) -> dict
+    eur_native: dict | None = None        # period -> EUR value where the source stores one
+    partner_key: str | None = None        # groups a partner's three lines
+    # Where a month is thousands of source rows (HMRC), points carry no ids
+    # and this fetches them for the months a finding actually cites.
+    ids_resolver: Any = None
+
+
+def _slug(text: str) -> str:
+    out = []
+    for ch in text.lower():
+        out.append(ch if ch.isalnum() else "-")
+    return "-".join(part for part in "".join(out).split("-") if part)
+
+
+def _pct(value) -> float | None:
+    """A printed percentage (30.2) as a fraction (0.302)."""
+    if value is None:
+        return None
+    try:
+        return float(value) / 100.0
+    except (TypeError, ValueError):
+        return None
+
+
+def _fx_table() -> dict[tuple[str, date], float]:
+    """Every ECB monthly average rate into euros held, keyed by (currency,
+    month). Same strictness as lookups.lookup_fx: a month's own rate or
+    nothing."""
+    import anomalies
+
+    out: dict[tuple[str, date], float] = {}
+    with anomalies._conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT ON (currency_from, rate_date)
+                   currency_from, rate_date, rate
+              FROM fx_rates
+             WHERE currency_to = 'EUR'
+          ORDER BY currency_from, rate_date, id DESC
+            """
+        )
+        for ccy, rate_date, rate in cur.fetchall():
+            out[(ccy, rate_date.replace(day=1))] = float(rate)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# GACC
+# ---------------------------------------------------------------------------
+
+
+def _gacc_rows(currency: str) -> list[dict]:
+    """The latest stored version of every partner row (section 4) and headline
+    row (section 1) GACC published in `currency`."""
+    import anomalies
+    import psycopg2.extras
+
+    with anomalies._conn() as conn, conn.cursor(
+        cursor_factory=psycopg2.extras.DictCursor
+    ) as cur:
+        cur.execute(
+            """
+            SELECT section_number, release_kind, release_id, period, unit,
+                   partner_country, flow, period_kind, value_amount, obs_id,
+                   source_row
+              FROM (
+                SELECT DISTINCT ON (
+                           o.release_id, o.partner_country, o.period_kind,
+                           o.flow, o.hs_code
+                       )
+                       r.section_number, r.release_kind, r.id AS release_id,
+                       r.period, r.unit, o.partner_country, o.flow,
+                       o.period_kind, o.value_amount, o.id AS obs_id,
+                       o.source_row
+                  FROM observations o
+                  JOIN releases r ON r.id = o.release_id
+                 WHERE r.source = 'gacc'
+                   AND r.currency = %s
+                   AND r.section_number IN (1, 4)
+                   AND o.commodity_label IS NULL
+                   AND o.value_amount IS NOT NULL
+                   AND o.flow IN ('export', 'import', 'balance')
+                   AND o.period_kind IN ('monthly', 'ytd', 'cumulative_jan_feb')
+              ORDER BY o.release_id, o.partner_country, o.period_kind,
+                       o.flow, o.hs_code, o.version_seen DESC
+              ) latest
+          ORDER BY period, release_id, obs_id
+            """,
+            (currency,),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
+def _index_gacc_rows(rows: list[dict], currency: str) -> dict:
+    """{(section, label): {flow: {period_kind: {period: row}}}} with one row
+    per cell: the preliminary release where several releases cover a month,
+    then the earliest release. Values are scaled to currency units."""
+    import anomalies
+
+    out: dict = {}
+    for r in rows:
+        scale, unit_ccy = anomalies.parse_unit_scale(r["unit"])
+        if scale is None or (unit_ccy and unit_ccy != currency):
+            log.warning("comparative_facts: skipping GACC row with unit %r (%s)",
+                        r["unit"], currency)
+            continue
+        section = r["section_number"]
+        label = r["partner_country"] if section == 4 else None
+        if section == 4 and not label:
+            continue
+        if section == 1 and r["partner_country"] is not None:
+            continue
+        rank = (0 if (r["release_kind"] or "").startswith("preliminary") else 1,
+                r["release_id"])
+        cell = (out.setdefault((section, label), {})
+                   .setdefault(r["flow"], {})
+                   .setdefault(r["period_kind"], {}))
+        row = {
+            "value": float(r["value_amount"]) * scale,
+            "obs_id": r["obs_id"],
+            "source_row": r["source_row"] or {},
+            "rank": rank,
+            "period": r["period"],
+        }
+        prev = cell.get(r["period"])
+        if prev is None or rank < prev["rank"]:
+            cell[r["period"]] = row
+    return out
+
+
+def _merge_labels(index: dict, labels: list[str], flow: str, kind: str) -> dict:
+    """One {period: row} for a logical line that GACC has spelled several
+    ways. `labels` is current spelling first; an older spelling only fills
+    months the current one lacks."""
+    out: dict = {}
+    for label in labels:
+        cell = index.get((4, label), {}).get(flow, {}).get(kind, {})
+        for period, row in cell.items():
+            out.setdefault(period, row)
+    return out
+
+
+def _gacc_flow_series(
+    index: dict, labels: list[str], flow: str, *,
+    section1: dict | None = None,
+    monthly_floor: date | None = None,
+    cumulative_floor: date | None = None,
+    checks: dict | None = None,
+    currency: str = "",
+) -> Series | None:
+    """Monthly points, combined January-February figures, derived Januaries
+    and published cumulatives for one partner and flow. `section1`, for the
+    world line, supplies GACC's printed rates and fills months the partner
+    table lacks."""
+    monthly = _merge_labels(index, labels, flow, "monthly")
+    cum = _merge_labels(index, labels, flow, "ytd")
+    blocks = _merge_labels(index, labels, flow, "cumulative_jan_feb")
+    s1 = (section1 or {}).get(flow, {})
+    s1_monthly, s1_cum, s1_blocks = (
+        s1.get("monthly", {}), s1.get("ytd", {}), s1.get("cumulative_jan_feb", {}))
+
+    def printed(row, key):
+        return _pct((row or {}).get("source_row", {}).get(key))
+
+    def agree(period, kind, row4, row1) -> bool:
+        ok = abs(row4["value"] - row1["value"]) <= GACC_SECTION1_ROUNDING + abs(row4["value"]) * 1e-6
+        if checks is not None:
+            checks[(currency, flow, kind, period)] = {
+                "partner_table_value": row4["value"],
+                "headline_table_value": row1["value"],
+                "agree": ok,
+                "obs_ids": [row4["obs_id"], row1["obs_id"]],
+            }
+        return ok
+
+    points: dict[date, Point] = {}
+    for period in sorted(set(monthly) | set(s1_monthly)):
+        if monthly_floor and period < monthly_floor:
+            continue
+        row4, row1 = monthly.get(period), s1_monthly.get(period)
+        row = row4 or row1
+        ids = [row["obs_id"]]
+        p_yoy = p_mom = None
+        if row1 is not None:
+            if row4 is None or agree(period, "monthly", row4, row1):
+                p_yoy = printed(row1, "published_yoy_pct")
+                p_mom = printed(row1, "published_mom_pct")
+                if row4 is not None:
+                    ids.append(row1["obs_id"])
+        points[period] = Point(period, row["value"], obs_ids=tuple(ids),
+                               printed_yoy=p_yoy, printed_mom=p_mom)
+
+    for period in sorted(set(blocks) | set(s1_blocks)):
+        if period.month != 2:
+            continue
+        if monthly_floor and date(period.year, 1, 1) < monthly_floor:
+            continue
+        if period in points or date(period.year, 1, 1) in points:
+            # GACC also published the months separately: prefer those.
+            continue
+        row4, row1 = blocks.get(period), s1_blocks.get(period)
+        row = row4 or row1
+        ids = [row["obs_id"]]
+        p_yoy = printed(row4, f"published_cumulative_yoy_{flow}_pct")
+        if row1 is not None and (row4 is None or agree(period, "cumulative_jan_feb", row4, row1)):
+            p_yoy = printed(row1, "published_cumulative_yoy_pct")
+            if row4 is not None:
+                ids.append(row1["obs_id"])
+        points[period] = Point(period, row["value"], months=2, obs_ids=tuple(ids),
+                               printed_yoy=p_yoy)
+
+    ytd: dict[date, Point] = {}
+    for period in sorted(set(cum) | set(s1_cum)):
+        if cumulative_floor and period < cumulative_floor:
+            continue
+        row4, row1 = cum.get(period), s1_cum.get(period)
+        row = row4 or row1
+        ids = [row["obs_id"]]
+        p_yoy = printed(row4, f"published_ytd_yoy_{flow}_pct")
+        if row1 is not None and (row4 is None or agree(period, "ytd", row4, row1)):
+            p_yoy = printed(row1, "published_ytd_yoy_pct")
+            if row4 is not None:
+                ids.append(row1["obs_id"])
+        ytd[period] = Point(period, row["value"], obs_ids=tuple(ids), printed_yoy=p_yoy)
+
+    # January recovered from a standalone February release: cumulative minus
+    # February. An identity on two published figures (see
+    # anomalies._gacc_derived_january_by_year for the history).
+    cum_all = dict(cum)
+    for period, row in s1_cum.items():
+        cum_all.setdefault(period, row)
+    for feb, feb_pt in list(points.items()):
+        if feb.month != 2 or feb_pt.months != 1:
+            continue
+        jan = date(feb.year, 1, 1)
+        if jan in points or (monthly_floor and jan < monthly_floor):
+            continue
+        cum_row = cum_all.get(feb)
+        if cum_row is None:
+            continue
+        jan_value = cum_row["value"] - feb_pt.value
+        if jan_value <= 0:
+            log.warning("comparative_facts: derived January %s not positive for %r/%s",
+                        feb.year, labels[0], flow)
+            continue
+        points[jan] = Point(jan, jan_value, derived=True,
+                            obs_ids=tuple(sorted({cum_row["obs_id"], *feb_pt.obs_ids})))
+    if not points:
+        return None
+    return Series(points.values(), kind="flow", ytd=ytd, combined_jan_feb_release=True)
+
+
+def _balance_series(positive: Series | None, negative: Series | None) -> Series | None:
+    """`positive` minus `negative`, month by month, where both have a figure
+    of the same shape. For GACC: exports minus imports (a positive value is
+    China's surplus). For Eurostat and HMRC: imports minus exports (a
+    positive value is the reporter's deficit)."""
+    if positive is None or negative is None:
+        return None
+    pts = []
+    for period, a in positive.by_period.items():
+        b = negative.by_period.get(period)
+        if b is None or a.months != b.months:
+            continue
+        pts.append(Point(period, a.value - b.value, months=a.months,
+                         obs_ids=tuple(sorted(set(a.obs_ids) | set(b.obs_ids))),
+                         derived=a.derived or b.derived))
+    ytd = {}
+    for period, a in positive.ytd.items():
+        b = negative.ytd.get(period)
+        if b is None:
+            continue
+        ytd[period] = Point(period, a.value - b.value,
+                            obs_ids=tuple(sorted(set(a.obs_ids) | set(b.obs_ids))))
+    if not pts:
+        return None
+    return Series(pts, kind="balance", ytd=ytd,
+                  combined_jan_feb_release=positive.combined_jan_feb_release)
+
+
+def _gacc_logical_lines() -> list[dict]:
+    """GACC partners as logical lines: {line_id, labels (current first),
+    iso2, aggregate_kind, alias_ids}. Spellings that share an ISO code are
+    one line; so are the pairs in GACC_LABEL_HISTORY."""
+    import anomalies
+
+    with anomalies._conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT id, raw_label, iso2, aggregate_kind
+                 FROM country_aliases
+                WHERE source = 'gacc'
+             ORDER BY id"""
+        )
+        aliases = cur.fetchall()
+    groups: dict[str, dict] = {}
+    for alias_id, raw_label, iso2, kind in aliases:
+        if iso2:
+            line_id = f"iso:{iso2}"
+        elif kind in ("eu_bloc", "asean", "rcep", "belt_road", "world"):
+            line_id = f"agg:{kind}"
+        else:
+            line_id = f"agg:{kind or 'other'}:{_slug(raw_label)}"
+        g = groups.setdefault(line_id, {
+            "line_id": line_id, "labels": [], "iso2": iso2,
+            "aggregate_kind": kind, "alias_ids": [],
+        })
+        # Later alias rows are newer spellings: keep them first.
+        g["labels"].insert(0, raw_label)
+        g["alias_ids"].insert(0, alias_id)
+    for g in groups.values():
+        for current, older in GACC_LABEL_HISTORY.items():
+            if current in g["labels"]:
+                for label in older:
+                    if label not in g["labels"]:
+                        g["labels"].append(label)
+    return sorted(groups.values(), key=lambda g: g["line_id"])
+
+
+def _gacc_subject(flow: str, name: str | None) -> str:
+    if name is None:
+        return {"export": "China's exports", "import": "China's imports",
+                "balance": "China's trade balance"}[flow]
+    return {"export": f"China's exports to {name}",
+            "import": f"China's imports from {name}",
+            "balance": f"China's trade balance with {name}"}[flow]
+
+
+def load_gacc_lines() -> tuple[list[Line], dict]:
+    """Every GACC partner line (exports, imports, balance) in the currencies
+    GACC published, plus an inventory of what was and was not used."""
+    indexes = {ccy: _index_gacc_rows(_gacc_rows(ccy), ccy) for ccy in ("USD", "CNY")}
+    logical = _gacc_logical_lines()
+    used_labels: set[str] = set()
+    lines: list[Line] = []
+    for g in logical:
+        used_labels.update(g["labels"])
+        is_world = g["aggregate_kind"] == "world"
+        is_eu = g["aggregate_kind"] == "eu_bloc"
+        name = None if is_world else _GACC_SUBJECT_NAMES.get(g["labels"][0], g["labels"][0])
+        fixed = None
+        if is_world:
+            fixed = "world"
+        elif is_eu:
+            fixed = "eu"
+        elif g["iso2"] == "GB":
+            fixed = "uk"
+        elif g["iso2"] == "US":
+            fixed = "us"
+        notes: list[str] = []
+        caveats = ["first_print"]
+        if is_eu:
+            notes.append(
+                "GACC's EU figures include the UK until January 2020, so this "
+                "series starts in March 2020 (the combined January-February 2020 "
+                "figure straddles the change) and full-year totals start in 2021."
+            )
+            caveats.append("gacc_eu_series_starts_2020_03")
+        if len(g["labels"]) > 1:
+            notes.append("GACC labels read as one line: " + "; ".join(g["labels"]) + ".")
+        per_flow: dict[str, dict[str, Series]] = {"export": {}, "import": {}, "balance": {}}
+        checks: dict = {}
+        for ccy, index in indexes.items():
+            section1 = index.get((1, None)) if is_world else None
+            kw = dict(
+                section1=section1,
+                monthly_floor=GACC_EU_FIRST_CLEAN_MONTH if is_eu else None,
+                cumulative_floor=GACC_EU_FIRST_CLEAN_CUMULATIVE if is_eu else None,
+                checks=checks, currency=ccy,
+            )
+            exp = _gacc_flow_series(index, g["labels"], "export", **kw)
+            imp = _gacc_flow_series(index, g["labels"], "import", **kw)
+            if exp is not None:
+                per_flow["export"][ccy] = exp
+            if imp is not None:
+                per_flow["import"][ccy] = imp
+            bal = _balance_series(exp, imp)
+            if bal is not None:
+                per_flow["balance"][ccy] = bal
+                if is_world:
+                    # GACC prints the balance; keep it beside the computed one.
+                    for kind in ("monthly", "ytd", "cumulative_jan_feb"):
+                        for period, row1 in (section1 or {}).get("balance", {}).get(kind, {}).items():
+                            if kind == "ytd":
+                                computed = bal.ytd.get(period)
+                            else:
+                                computed = bal.by_period.get(period)
+                            if computed is None:
+                                continue
+                            checks[(ccy, "balance", kind, period)] = {
+                                "computed_value": computed.value,
+                                "headline_table_value": row1["value"],
+                                "agree": abs(computed.value - row1["value"]) <= 2 * GACC_SECTION1_ROUNDING,
+                                "obs_ids": sorted({row1["obs_id"], *computed.obs_ids}),
+                            }
+        for flow in ("export", "import", "balance"):
+            bases = per_flow[flow]
+            if not bases:
+                continue
+            subject = _gacc_subject(flow, name)
+            wordings = {
+                ccy: Wording(
+                    subject=subject, currency=ccy,
+                    kind="balance" if flow == "balance" else "flow",
+                    positive_noun="surplus", negative_noun="deficit",
+                    total_note="GACC's preliminary cumulative figures",
+                )
+                for ccy in bases
+            }
+            anchors = sorted({
+                p.period for s in bases.values() for p in s.points if not p.derived
+            })
+            lines.append(Line(
+                key=f"gacc:{g['line_id']}:{flow}",
+                family="gacc", flow=flow, subject=subject,
+                entity={
+                    "line_id": g["line_id"], "labels": g["labels"],
+                    "raw_label": g["labels"][0], "iso2": g["iso2"],
+                    "aggregate_kind": g["aggregate_kind"],
+                    "alias_id": g["alias_ids"][0] if g["alias_ids"] else None,
+                    "name": name or "the world",
+                },
+                bases=bases, wordings=wordings, primary_order=("USD", "CNY"),
+                anchors=anchors, fixed_place=fixed,
+                entrepot=g["iso2"] in ENTREPOT_ISO2,
+                notes=list(notes), caveat_codes=list(caveats),
+                printed_checks=checks if is_world else None,
+                partner_key=f"gacc:{g['line_id']}",
+            ))
+    seen_labels: dict[str, int] = {}
+    for index in indexes.values():
+        for (section, label), flows in index.items():
+            if section != 4 or label in used_labels:
+                continue
+            n = sum(len(cells) for kinds in flows.values() for cells in kinds.values())
+            seen_labels[label] = seen_labels.get(label, 0) + n
+    inventory = {
+        "gacc_labels_without_a_line": dict(sorted(seen_labels.items())),
+        "gacc_headline_months": {
+            ccy: sorted(
+                p.isoformat()
+                for p in indexes[ccy].get((1, None), {}).get("export", {}).get("monthly", {})
+            )
+            for ccy in indexes
+        },
+    }
+    return lines, inventory
+
+
+# ---------------------------------------------------------------------------
+# Eurostat and HMRC
+# ---------------------------------------------------------------------------
+
+
+def _hmrc_allgoods_totals(flow: str, partners: tuple) -> dict:
+    """All-goods UK totals per month: {period: (gbp, eur, n_rows)}.
+
+    Sterling is the currency HMRC publishes: the sum of `_value_gbp_total`
+    over the CN8 detail rows. The euro figure is the same rows' stored value
+    (converted at ingest), as anomalies._hmrc_allgoods_totals sums it. A
+    month where any row lacks its sterling value is left out rather than
+    undercounted. Observation ids are NOT returned: a month is several
+    thousand rows, so they are fetched only for the months a finding cites
+    (see _hmrc_ids)."""
+    import anomalies
+
+    out: dict[date, tuple[float, float, int]] = {}
+    with anomalies._conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT r.period,
+                   SUM((o.source_row->>'_value_gbp_total')::numeric) AS total_gbp,
+                   COALESCE(SUM(o.value_amount), 0) AS total_eur,
+                   COUNT(*) AS n_rows,
+                   COUNT(*) FILTER (WHERE o.source_row->>'_value_gbp_total' IS NULL) AS missing
+              FROM observations o
+              JOIN releases r ON r.id = o.release_id
+             WHERE r.source = 'hmrc'
+               AND o.flow = %s
+               AND o.period_kind = 'monthly'
+               AND o.partner_country = ANY(%s)
+          GROUP BY r.period
+            """,
+            (flow, list(partners)),
+        )
+        for period, gbp, eur, n_rows, missing in cur.fetchall():
+            if gbp is None or missing:
+                continue
+            out[period] = (float(gbp), float(eur), int(n_rows))
+    return out
+
+
+def _hmrc_ids(flows: tuple, partners: tuple, periods) -> list[int]:
+    """Observation ids of the HMRC rows behind the given months and flows."""
+    import anomalies
+
+    periods = sorted(set(periods))
+    if not periods:
+        return []
+    with anomalies._conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT o.id
+              FROM observations o
+              JOIN releases r ON r.id = o.release_id
+             WHERE r.source = 'hmrc'
+               AND o.flow = ANY(%s)
+               AND o.period_kind = 'monthly'
+               AND o.partner_country = ANY(%s)
+               AND r.period = ANY(%s)
+          ORDER BY o.id
+            """,
+            (list(flows), list(partners), periods),
+        )
+        return [r[0] for r in cur.fetchall()]
+
+
+def _series_from_totals(totals: dict, floor: date | None) -> Series | None:
+    pts = [Point(p, v, obs_ids=tuple(ids)) for p, (v, ids) in totals.items()
+           if floor is None or p >= floor]
+    return Series(pts, kind="flow") if pts else None
+
+
+def load_europe_lines() -> list[Line]:
+    """EU-27 (Eurostat, euros) and UK (HMRC, sterling) trade with China:
+    imports, exports and the balance, for China alone and for China with
+    Hong Kong and Macao."""
+    import anomalies
+
+    floor = anomalies.CHINA_SHARE_MIN_ANCHOR
+    lines: list[Line] = []
+    scope_words = {"cn_only": "China", "cn_hk_mo": "China, Hong Kong and Macao"}
+    for scope, partners in anomalies.TRADE_BALANCE_PARTNER_SCOPES.items():
+        partner_words = scope_words.get(scope, scope)
+        for reporter in ("eu27", "uk"):
+            if reporter == "eu27":
+                family, ccy, who, whose = "eurostat", "EUR", "EU-27", "the EU-27's"
+                imp_t = anomalies._eurostat_bloc_allgoods_totals("import", partners)
+                exp_t = anomalies._eurostat_bloc_allgoods_totals("export", partners)
+                eur_imp = eur_exp = None
+                notes = [
+                    "Eurostat all-goods totals (product 000TOTAL), EU-27 reporters. "
+                    "Imports are valued CIF and exports FOB.",
+                    "Series start in January 2019: the stored 2017 and 2018 rows are "
+                    "duplicated and are not used.",
+                ]
+                caveats = ["first_print"]
+            else:
+                family, ccy, who, whose = "hmrc", "GBP", "UK", "the UK's"
+                uk_imp = _hmrc_allgoods_totals("import", partners)
+                uk_exp = _hmrc_allgoods_totals("export", partners)
+                imp_t = {p: (v[0], ()) for p, v in uk_imp.items()}
+                exp_t = {p: (v[0], ()) for p, v in uk_exp.items()}
+                eur_imp = {p: (v[1], ()) for p, v in uk_imp.items()}
+                eur_exp = {p: (v[1], ()) for p, v in uk_exp.items()}
+                notes = [
+                    "HMRC Overseas Trade Statistics, summed over commodity detail. "
+                    "HMRC suppresses some values, so this can sit a little below "
+                    "its published UK-China total.",
+                    "A single UK month can be moved by one-off shipments (gold, "
+                    "aircraft, machinery): check the commodity detail before "
+                    "reading a monthly record as a trend.",
+                ]
+                caveats = ["first_print", "uk_single_month_lumpy"]
+            imp = _series_from_totals(imp_t, floor)
+            exp = _series_from_totals(exp_t, floor)
+            bal = _balance_series(imp, exp)
+            subjects = {
+                "import": f"{who} imports from {partner_words}",
+                "export": f"{who} exports to {partner_words}",
+                "balance": f"{whose} goods trade balance with {partner_words}",
+            }
+            for flow, series in (("import", imp), ("export", exp), ("balance", bal)):
+                if series is None:
+                    continue
+                eur_native = None
+                if reporter == "uk" and eur_imp is not None and eur_exp is not None:
+                    if flow == "import":
+                        eur_native = {p: v for p, (v, _i) in eur_imp.items()}
+                    elif flow == "export":
+                        eur_native = {p: v for p, (v, _i) in eur_exp.items()}
+                    else:
+                        eur_native = {p: eur_imp[p][0] - eur_exp[p][0]
+                                      for p in set(eur_imp) & set(eur_exp)}
+                lines.append(Line(
+                    key=f"{family}:{reporter}:{scope}:{flow}",
+                    family=family, flow=flow, subject=subjects[flow],
+                    entity={"reporter_scope": reporter, "partner_scope": scope,
+                            "partners": list(partners), "name": who},
+                    bases={ccy: series},
+                    wordings={ccy: Wording(
+                        subject=subjects[flow], currency=ccy,
+                        kind="balance" if flow == "balance" else "flow",
+                        # Imports minus exports: a positive balance is a deficit.
+                        positive_noun="deficit", negative_noun="surplus",
+                    )},
+                    primary_order=(ccy,),
+                    anchors=sorted(p.period for p in series.points),
+                    fixed_place="eu" if reporter == "eu27" else "uk",
+                    notes=list(notes), caveat_codes=list(caveats),
+                    eur_native=eur_native,
+                    partner_key=f"{family}:{reporter}:{scope}",
+                    ids_resolver=(
+                        (lambda periods, _f=flow, _p=tuple(partners): _hmrc_ids(
+                            ("import", "export") if _f == "balance" else (_f,), _p, periods))
+                        if reporter == "uk" else None
+                    ),
+                ))
+    return lines
+
+
+# ===========================================================================
+# The analyser
+# ===========================================================================
+
+
+def _slim_ids(obj, cap: int = EVIDENCE_IDS_INLINE_MAX):
+    """Replace very long observation-id lists inside a detail blob by a
+    count. The ids themselves stay on the finding's observation_ids."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if (k.endswith("obs_ids") and isinstance(v, list) and len(v) > cap):
+                out[k] = []
+                out[k[:-3] + "count"] = len(v)
+                out[k[:-3] + "note"] = "listed on the finding's observation_ids"
+            else:
+                out[k] = _slim_ids(v, cap)
+        return out
+    if isinstance(obj, list):
+        return [_slim_ids(v, cap) for v in obj]
+    return obj
+
+
+def _collect_ids(basis: dict) -> set:
+    """Observation ids that back a basis: the anchor, its comparators and
+    every fact's evidence. Not the whole window."""
+    ids: set = set(basis["level"]["obs_ids"])
+    ch = basis["changes"]
+    for block, keys in (
+        (ch.get("mom"), ("prev_obs_ids",)),
+        (ch.get("yoy"), ("prior_obs_ids",)),
+        (ch.get("yoy_previous"), ("obs_ids",)),
+        (ch.get("two_year"), ("prior_obs_ids", "middle_obs_ids")),
+        (ch.get("cumulative"), ("obs_ids", "prior_obs_ids")),
+        (basis.get("jan_feb"), ("obs_ids", "prior_obs_ids")),
+    ):
+        if block:
+            for k in keys:
+                ids.update(block.get(k) or [])
+    for f in basis["facts"]:
+        for e in f.get("evidence", []):
+            ids.update(e.get("obs_ids") or [])
+    for t in basis["next_release"]["thresholds"]:
+        ids.update(t.get("obs_ids") or [])
+    return ids
+
+
+def _evidence_periods(basis: dict) -> set:
+    """The single months a basis cites: the anchor, its comparators and each
+    fact's evidence. Sums of many months (a running total) are left out: they
+    are cited by their month range, not row by row."""
+    out: set = {date.fromisoformat(basis["level"]["period"])}
+    ch = basis["changes"]
+    if ch.get("mom") and ch["mom"].get("prev_value") is not None:
+        out.add(date.fromisoformat(ch["mom"]["prev_period"]))
+    if ch.get("yoy") and ch["yoy"].get("prior_value") is not None:
+        out.add(date.fromisoformat(ch["yoy"]["prior_period"]))
+    if ch.get("yoy_previous"):
+        out.add(date.fromisoformat(ch["yoy_previous"]["period"]))
+    if ch.get("two_year"):
+        out.add(date.fromisoformat(ch["two_year"]["prior_period"]))
+        out.add(date.fromisoformat(ch["two_year"]["middle_period"]))
+    for f in basis["facts"]:
+        for e in f.get("evidence", []):
+            if e.get("months", 1) <= 2:
+                out.add(date.fromisoformat(e["period"]))
+    return out
+
+
+def _cross_currency(bases: dict) -> list[dict]:
+    """Where the same kind of claim comes out differently in dollars and in
+    yuan. Both are published by GACC, so neither is wrong; the difference is
+    the exchange rate and belongs in front of the reporter."""
+    if len(bases) < 2:
+        return []
+    def claims(basis):
+        out = {}
+        for f in basis["facts"]:
+            if f["kind"] in ("extreme", "rate_extreme", "same_month_extreme"):
+                out[(f["kind"], f["direction"])] = f.get("since") or f.get("since_year") or "window"
+            elif f["kind"] == "streak":
+                out[("streak", f["state"])] = f"{f['direction']}:{f['periods']}"
+        return out
+    ccys = sorted(bases)
+    a, b = claims(bases[ccys[0]]), claims(bases[ccys[1]])
+    diffs = []
+    for key in sorted(set(a) | set(b)):
+        if a.get(key) != b.get(key):
+            diffs.append({"claim": list(key), ccys[0]: a.get(key), ccys[1]: b.get(key)})
+    return diffs
+
+
+def _eur_context(line: Line, anchor: date, fx: dict) -> dict | None:
+    """Euro equivalents for context. GACC lines: both conversion paths, each
+    month at its own ECB monthly average. HMRC lines: the euro value stored
+    at ingest. Eurostat lines are already in euros."""
+    if line.family == "eurostat":
+        return None
+    if line.family == "hmrc":
+        native = line.eur_native or {}
+        cur = native.get(anchor)
+        prior = native.get(date(anchor.year - 1, anchor.month, 1))
+        yoy = None
+        if cur is not None and prior and (prior > 0) == (cur > 0):
+            yoy = (cur - prior) / abs(prior)
+        return {
+            "stored": {"value": cur, "prior_value": prior, "yoy_pct": yoy},
+            "note": ("Euro value as converted from sterling when the month was "
+                     "ingested, for comparison with the EU figures only."),
+        }
+    out: dict[str, Any] = {}
+    for ccy, path in (("CNY", "via_cny"), ("USD", "via_usd")):
+        series = line.bases.get(ccy)
+        if series is None:
+            continue
+        p = series.by_period.get(anchor)
+        if p is None:
+            continue
+        rate = fx.get((ccy, anchor))
+        if rate is None:
+            out[path] = {"value": None, "reason": "no_fx_rate"}
+            continue
+        value = p.value * rate
+        prior_v, prior_period, _ids, _how = series.comparator(p, 1)
+        prior_rate = fx.get((ccy, prior_period))
+        prior_eur = yoy = None
+        if prior_v is not None and prior_rate is not None:
+            prior_eur = prior_v * prior_rate
+            if prior_eur != 0 and (prior_eur > 0) == (value > 0):
+                yoy = (value - prior_eur) / abs(prior_eur)
+        out[path] = {"value": value, "rate": rate, "prior_value": prior_eur,
+                     "prior_rate": prior_rate, "yoy_pct": yoy}
+    if not out:
+        return None
+    out["note"] = (
+        "Euro figures are conversions of GACC's published yuan and dollar "
+        "tables at ECB monthly average rates, each month at its own rate. "
+        "They are context, not a published figure, and the two paths differ "
+        "because the yuan-dollar rate GACC used is not the ECB's."
+    )
+    return out
+
+
+def _trade_12m_eur(lines_by_key: dict, line: Line, anchor: date, fx: dict) -> float | None:
+    """Twelve months of exports plus imports for the line's partner, in
+    euros, ending at the anchor: the size test for promotion."""
+    if line.partner_key is None:
+        return None
+    total = 0.0
+    for flow in ("export", "import"):
+        other = lines_by_key.get(f"{line.partner_key}:{flow}")
+        if other is None:
+            return None
+        if other.family == "hmrc":
+            native = other.eur_native or {}
+            for k in range(12):
+                v = native.get(month_add(anchor, -k))
+                if v is None:
+                    return None
+                total += v
+            continue
+        ccy = "EUR" if other.family == "eurostat" else ("CNY" if "CNY" in other.bases else "USD")
+        series = other.bases.get(ccy)
+        if series is None:
+            return None
+        k = 0
+        while k < 12:
+            m = month_add(anchor, -k)
+            p = series.by_period.get(m)
+            rate = 1.0 if ccy == "EUR" else fx.get((ccy, m))
+            if p is None and m.month == 1:
+                # January inside a combined figure: counted with February.
+                feb = series.by_period.get(date(m.year, 2, 1))
+                if feb is not None and feb.months == 2 and k > 0:
+                    k += 1
+                    continue
+                return None
+            if p is None or rate is None:
+                return None
+            if p.months == 2 and k == 11:
+                return None          # the window would cut the block in half
+            total += p.value * rate
+            k += 1
+    return total
+
+
+def _caveat_codes(line: Line, bases: dict) -> list[str]:
+    """The line's standing caveats plus the two existing GACC window caveats
+    where they apply to the months actually compared."""
+    codes = list(line.caveat_codes or [])
+    if any(b["window"]["combined_jan_feb_years"] for b in bases.values()):
+        codes.append("jan_feb_combined")
+    if any(b["window"]["derived_months"] for b in bases.values()):
+        codes.append("jan_derived_from_feb")
+    return codes
+
+
+def _build_finding(line: Line, anchor: date, lines_by_key: dict, fx: dict) -> dict | None:
+    """Everything `emit_finding` needs for one line at one anchor, or None
+    when no currency has a figure for the month."""
+    bases: dict[str, dict] = {}
+    withheld: list[str] = []
+    for ccy, series in line.bases.items():
+        check = (line.printed_checks or {}).get((ccy, line.flow, "monthly", anchor))
+        if check is None:
+            check = (line.printed_checks or {}).get((ccy, line.flow, "cumulative_jan_feb", anchor))
+        if check is not None and not check["agree"]:
+            # GACC's two tables disagree about this month beyond rounding:
+            # say nothing in this currency rather than pick one.
+            withheld.append(ccy)
+            continue
+        basis = compute_basis(series, anchor, line.wordings[ccy])
+        if basis is not None:
+            bases[ccy] = basis
+    if not bases:
+        return {"withheld": withheld} if withheld else None
+    primary = next((c for c in line.primary_order if c in bases), sorted(bases)[0])
+    pb = bases[primary]
+    obs_ids: set = set()
+    for basis in bases.values():
+        obs_ids |= _collect_ids(basis)
+    cited_by_month_range = False
+    if line.ids_resolver is not None:
+        periods: set = set()
+        for basis in bases.values():
+            periods |= _evidence_periods(basis)
+        obs_ids |= set(line.ids_resolver(periods))
+        cited_by_month_range = True
+    notable = [f for f in pb["facts"] if f["notable"]]
+    trade_12m = _trade_12m_eur(lines_by_key, line, anchor, fx)
+    yoy = pb["changes"]["yoy"]
+    rate_to_eur = 1.0 if primary == "EUR" else fx.get((primary, anchor))
+    contribution = None
+    if yoy.get("abs") is not None:
+        contribution = {
+            "currency": primary,
+            "abs": yoy["abs"],
+            "eur": yoy["abs"] * rate_to_eur if rate_to_eur is not None else None,
+        }
+    printed = None
+    if line.printed_checks:
+        printed = {}
+        for (ccy, flow, kind, period), chk in line.printed_checks.items():
+            if flow == line.flow and period == anchor:
+                printed.setdefault(ccy, {})[kind] = chk
+    period_words = (
+        f"January-February {anchor.year}" if pb["level"]["months"] == 2 else fmt_month(anchor)
+    )
+    head = f"{line.subject}, {period_words}: {pb['level']['text']}"
+    rate_words = None
+    shown = yoy.get("printed_pct") if yoy.get("printed_pct") is not None else yoy.get("pct")
+    if shown is not None:
+        rate_words = (f"{'up' if shown >= 0 else 'down'} {fmt_pct(shown)} on a year earlier"
+                      + (" (printed rate)" if yoy.get("printed_pct") is not None else ""))
+        head += f", {rate_words}"
+    title = head + (f"; {notable[0]['text']}" if notable else "")
+    body_lines = [head + "."]
+    for ccy in ([primary] + [c for c in sorted(bases) if c != primary]):
+        b = bases[ccy]
+        body_lines.append("")
+        body_lines.append(f"In {ccy}, as published, {b['level']['text']}:")
+        if not b["facts"]:
+            body_lines.append("  no comparative fact met the storage thresholds.")
+        for f in b["facts"]:
+            body_lines.append(f"  {'*' if f['notable'] else '-'} {f['text']}")
+        body_lines.append(f"  {b['window']['statement']}")
+    body_lines.append("")
+    body_lines.append(
+        "First-release figures: each month is compared as it was stored when "
+        "first published. Later revisions by the source are not applied, so a "
+        "rate computed here can differ from the rate the source prints."
+    )
+    for note in line.notes or []:
+        body_lines.append(note)
+    if withheld:
+        body_lines.append(
+            "Withheld in " + ", ".join(withheld) + ": GACC's headline table and "
+            "partner table disagree about this month beyond rounding."
+        )
+    detail = {
+        "method": METHOD,
+        "series": {
+            "key": line.key, "family": line.family, "flow": line.flow,
+            "subject": line.subject, "entity": line.entity,
+            "currencies": sorted(bases),
+        },
+        "windows": {"anchor_period": anchor.isoformat(),
+                    "anchor_months": pb["level"]["months"]},
+        "primary_basis": primary,
+        "bases": bases,
+        "cross_currency": _cross_currency(bases),
+        "eur": _eur_context(line, anchor, fx),
+        "printed_check": printed,
+        "withheld_bases": withheld,
+        "promotion": {
+            "fixed_place": line.fixed_place,
+            "entrepot": line.entrepot,
+            "trade_12m_eur": trade_12m,
+            "value_floor_eur": VALUE_FLOOR_EUR_12M,
+            "floor_met": bool(trade_12m is not None and trade_12m >= VALUE_FLOOR_EUR_12M),
+            "contribution": contribution,
+            "notable_count": len(notable),
+            "max_rarity_months": max((f["rarity_months"] for f in notable), default=0),
+        },
+        "vintage": {
+            "first_print": True,
+            "statement": "Figures as stored when each month was first published.",
+        },
+        "citation": {
+            "observation_ids_cover": (
+                "the anchor month, each comparator month and each fact's evidence months"
+                + ("; running totals are cited by their month range, because each "
+                   "month is thousands of source rows" if cited_by_month_range else "")
+            ),
+        },
+        "notes": list(line.notes or []),
+        "caveat_codes": _caveat_codes(line, bases),
+    }
+    value_fields = {
+        "method": METHOD,
+        "anchor": anchor.isoformat(),
+        "primary_basis": primary,
+        "bases": sorted(bases),
+        "level": round(pb["level"]["value"], 2),
+        "yoy_pct": round(yoy["pct"], 6) if yoy.get("pct") is not None else None,
+        "printed_yoy_pct": yoy.get("printed_pct"),
+        "facts_digest": facts_digest(bases),
+        "floor_met": detail["promotion"]["floor_met"],
+    }
+    return {
+        "natural_key": (line.key, anchor.strftime("%Y-%m")),
+        "value_fields": value_fields,
+        "observation_ids": sorted(obs_ids),
+        "score": float(len(notable)),
+        "title": title,
+        "body": "\n".join(body_lines),
+        "detail": _slim_ids(detail),
+        "bases": bases,
+        "withheld": withheld,
+    }
+
+
+def load_lines() -> tuple[list[Line], dict]:
+    gacc, inventory = load_gacc_lines()
+    return gacc + load_europe_lines(), inventory
+
+
+def detect_comparative_facts(
+    anchors: int = 2,
+    *,
+    dry_run: bool = False,
+    families: tuple | None = None,
+) -> dict:
+    """Compute comparative facts for every line at its latest `anchors`
+    months and store one finding per (line, month).
+
+    `anchors`: how many of each line's most recent published months to
+    cover. The default of two keeps the latest month and the one before it
+    current (so a late revision to the previous month is picked up); pass a
+    larger number to backfill.
+
+    `dry_run`: compute and count, write nothing. The returned dict then
+    carries `by_anchor` (per month: lines, stored facts, notable facts by
+    kind, lines above the value floor with a two-year extreme) and the
+    loader's inventory, for calibrating the thresholds before they reach a
+    page.
+
+    Returns counts: emitted, inserted_new, confirmed_existing, superseded,
+    lines, skipped_no_basis, withheld_crosscheck.
+    """
+    import anomalies
+    import findings_io
+
+    counts: dict[str, Any] = {
+        "emitted": 0, "inserted_new": 0, "confirmed_existing": 0, "superseded": 0,
+        "lines": 0, "skipped_no_basis": 0, "withheld_crosscheck": 0,
+    }
+    lines, inventory = load_lines()
+    if families:
+        lines = [l for l in lines if l.family in families]
+    counts["lines"] = len(lines)
+    fx = _fx_table()
+    lines_by_key = {l.key: l for l in lines}
+
+    def work():
+        for line in lines:
+            for anchor in line.anchors[-anchors:] if anchors else line.anchors:
+                built = _build_finding(line, anchor, lines_by_key, fx)
+                if built is None:
+                    counts["skipped_no_basis"] += 1
+                    continue
+                if built.get("withheld"):
+                    counts["withheld_crosscheck"] += len(built["withheld"])
+                if "detail" not in built:
+                    continue
+                yield line, anchor, built
+
+    if dry_run:
+        by_anchor: dict[str, dict] = {}
+        for line, anchor, built in work():
+            row = by_anchor.setdefault(anchor.isoformat(), {
+                "lines": 0, "facts_stored": 0, "facts_notable": 0,
+                "notable_by_kind": {}, "window_records": 0,
+                "lines_for_unusual_list": 0, "by_family": {},
+            })
+            row["lines"] += 1
+            row["by_family"][line.family] = row["by_family"].get(line.family, 0) + 1
+            primary = built["bases"][built["detail"]["primary_basis"]]
+            for f in primary["facts"]:
+                row["facts_stored"] += 1
+                if f["notable"]:
+                    row["facts_notable"] += 1
+                    row["notable_by_kind"][f["kind"]] = row["notable_by_kind"].get(f["kind"], 0) + 1
+                if f.get("window_record") and f["kind"] == "extreme":
+                    row["window_records"] += 1
+            if qualifies_as_unusual(built["detail"]):
+                row["lines_for_unusual_list"] += 1
+        counts["dry_run"] = True
+        counts["by_anchor"] = dict(sorted(by_anchor.items()))
+        counts["inventory"] = inventory
+        return counts
+
+    with anomalies._conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO scrape_runs (source_url, status) VALUES (%s, 'running') RETURNING id",
+            (SOURCE_URL,),
+        )
+        analysis_run_id = cur.fetchone()[0]
+    try:
+        for line, anchor, built in work():
+            with anomalies._conn() as conn, conn.cursor() as cur:
+                _, action = findings_io.emit_finding(
+                    cur,
+                    scrape_run_id=analysis_run_id,
+                    kind="anomaly",
+                    subkind=SUBKIND,
+                    natural_key=findings_io.nk_comparative_facts(*built["natural_key"]),
+                    value_fields=built["value_fields"],
+                    observation_ids=built["observation_ids"],
+                    score=built["score"],
+                    title=built["title"],
+                    body=built["body"],
+                    detail=built["detail"],
+                )
+            anomalies._tally(counts, action)
+        with anomalies._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE scrape_runs SET status='success', ended_at=now() WHERE id=%s",
+                (analysis_run_id,),
+            )
+    except Exception as e:
+        log.exception("comparative-facts analysis failed")
+        with anomalies._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE scrape_runs SET status='failed', error_message=%s, ended_at=now() WHERE id=%s",
+                (str(e), analysis_run_id),
+            )
+        raise
+    return counts
+
+
+def format_dry_run(counts: dict) -> str:
+    """The dry run as a table a person can read in a terminal: one row per
+    month, then what the loaders did and did not use."""
+    lines = [
+        "Comparative facts, dry run (nothing written).",
+        f"Lines: {counts.get('lines', 0)}   "
+        f"withheld by the GACC table cross-check: {counts.get('withheld_crosscheck', 0)}",
+        "",
+        f"{'month':<9}{'lines':>6}{'stored':>8}{'notable':>9}{'records':>9}{'unusual':>9}  notable by kind",
+    ]
+    for anchor, row in (counts.get("by_anchor") or {}).items():
+        kinds = ", ".join(f"{k} {v}" for k, v in sorted(row["notable_by_kind"].items()))
+        lines.append(
+            f"{anchor[:7]:<9}{row['lines']:>6}{row['facts_stored']:>8}"
+            f"{row['facts_notable']:>9}{row['window_records']:>9}"
+            f"{row['lines_for_unusual_list']:>9}  {kinds}"
+        )
+    lines += [
+        "",
+        "stored  = facts that met the storage thresholds (primary currency)",
+        "notable = facts eligible for the top of a page",
+        "records = monthly figures that are the highest or lowest in the data held",
+        "unusual = lines that would reach the 'unusual this month' list: no fixed",
+        "          place, not an entrepot, above the value floor, with a two-year",
+        "          high or low or a broken run. If this runs to dozens, raise",
+        "          VALUE_FLOOR_EUR_12M or NOTABLE_SPAN_MONTHS before it reaches a page.",
+    ]
+    inv = counts.get("inventory") or {}
+    orphans = inv.get("gacc_labels_without_a_line") or {}
+    lines.append("")
+    if orphans:
+        lines.append("GACC partner labels held but attached to no line "
+                     "(add a country_aliases row, or a GACC_LABEL_HISTORY entry "
+                     "for an older spelling):")
+        for label, n in orphans.items():
+            lines.append(f"  {label!r}: {n} observations")
+    else:
+        lines.append("Every GACC partner label held is attached to a line.")
+    for ccy, months in (inv.get("gacc_headline_months") or {}).items():
+        if months:
+            lines.append(f"GACC headline table ({ccy}): {len(months)} months, "
+                         f"{months[0][:7]} to {months[-1][:7]}. A world record can "
+                         "only be claimed inside the months held.")
+        else:
+            lines.append(f"GACC headline table ({ccy}): none held. Run "
+                         "`python scrape.py --gacc-replay-snapshots` to parse the stored pages.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Promotion rules (read by the page builders; printed on the Method tab)
+# ---------------------------------------------------------------------------
+
+# Facts in the order a page shows them for a line.
+FACT_PRIORITY = (
+    "extreme", "rate_extreme", "running_total", "streak", "count_above",
+    "same_month_extreme", "two_year",
+)
+
+
+def ranked_facts(basis: dict, *, notable_only: bool = True) -> list[dict]:
+    """A basis's facts in display order: by kind (FACT_PRIORITY), then the
+    rarer first."""
+    facts = [f for f in basis.get("facts", []) if f["notable"] or not notable_only]
+    order = {k: i for i, k in enumerate(FACT_PRIORITY)}
+    return sorted(facts, key=lambda f: (order.get(f["kind"], 99), -f.get("rarity_months", 0)))
+
+
+def qualifies_as_unusual(detail: dict) -> bool:
+    """The rule for the "unusual this month" list: a line without a fixed
+    place, not an entrepot, a flow (not a balance), above the value floor,
+    whose figure or growth rate is the highest or lowest for at least
+    NOTABLE_SPAN_MONTHS, or which broke a run of at least NOTABLE_BREAK_AFTER."""
+    promo = detail.get("promotion") or {}
+    if promo.get("fixed_place") or promo.get("entrepot") or not promo.get("floor_met"):
+        return False
+    if (detail.get("series") or {}).get("flow") == "balance":
+        return False
+    basis = (detail.get("bases") or {}).get(detail.get("primary_basis")) or {}
+    return bool(unusual_facts(basis))
+
+
+def unusual_facts(basis: dict) -> list[dict]:
+    out = []
+    for f in basis.get("facts", []):
+        if not f["notable"]:
+            continue
+        if f["kind"] in ("extreme", "rate_extreme") and f.get("rarity_months", 0) >= NOTABLE_SPAN_MONTHS:
+            out.append(f)
+        elif f["kind"] == "streak" and f.get("state") == "break":
+            out.append(f)
+    return sorted(out, key=lambda f: -f.get("rarity_months", 0))

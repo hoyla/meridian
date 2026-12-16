@@ -1416,6 +1416,7 @@ _FINDING_FAMILIES = [
     ("trade_balance", "Trade-balance (deficit) series"),
     ("gacc_bilateral", "GACC bilateral (per-country)"),
     ("gacc_aggregate", "GACC bloc aggregates"),
+    ("comparative_facts", "Comparative facts (records, runs, running totals)"),
 ]
 
 

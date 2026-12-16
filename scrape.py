@@ -1538,11 +1538,23 @@ def main() -> None:
                             "gacc-aggregate-yoy",
                             "gacc-bilateral-aggregate-yoy",
                             "gacc-commodity-yoy", "partner-share",
-                            "trade-balance", "china-all-goods-share", "llm-framing"],
+                            "trade-balance", "china-all-goods-share",
+                            "comparative-facts", "llm-framing"],
                    help="Run a deterministic anomaly pass over already-ingested data, "
                         "or 'llm-framing' to generate per-hs-group lead scaffolds "
                         "(anomaly summary + 2-3 picked hypotheses + corroboration steps; "
                         "consumes existing deterministic findings)")
+    p.add_argument("--facts-anchors", type=int, default=2, metavar="N",
+                   help="For --analyse comparative-facts: how many of each line's "
+                        "most recent months to cover (default 2: the latest month "
+                        "and the one before). Use a larger number to backfill, or "
+                        "12 with --facts-dry-run to count a year of releases.")
+    p.add_argument("--facts-dry-run", action="store_true",
+                   help="For --analyse comparative-facts: compute and print the "
+                        "counts per month (lines, stored facts, notable facts by "
+                        "kind, lines that would reach the 'unusual' list) and the "
+                        "GACC labels and headline-table months held. Writes nothing. "
+                        "This is the calibration step for the thresholds.")
     p.add_argument("--llm-model", metavar="NAME", default=None,
                    help=f"Ollama model name for --analyse llm-framing. Default: "
                         f"{llm_framing.DEFAULT_OLLAMA_MODEL}")
@@ -2374,6 +2386,21 @@ def main() -> None:
         # dupes make 2017-18 unreliable).
         counts = anomalies.detect_china_all_goods_share()
         log.info("China all-goods share analysis: %s", counts)
+        return
+
+    if args.analyse == "comparative-facts":
+        # Records, streaks, counts above a round number, two-year change and
+        # the running total against the record year, for every monthly line
+        # held, in the currency each source publishes. One finding per
+        # (line, month) under subkind 'comparative_facts'.
+        import comparative_facts
+        counts = comparative_facts.detect_comparative_facts(
+            anchors=args.facts_anchors, dry_run=args.facts_dry_run,
+        )
+        if args.facts_dry_run:
+            print(comparative_facts.format_dry_run(counts))
+        else:
+            log.info("comparative-facts analysis: %s", counts)
         return
 
     if args.analyse == "llm-framing":

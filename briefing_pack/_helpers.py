@@ -375,6 +375,7 @@ _SUBKIND_PLAIN_LABELS: dict[str, str] = {
     "trade_balance_uk": "UK–China trade deficit (all-goods, CN+HK+MO)",
     "trade_balance_cn_only": "EU–China trade deficit (all-goods, CN-only — matches Eurostat's published figure)",
     "trade_balance": "EU–China trade deficit (all-goods, CN+HK+MO)",
+    "comparative_facts": "comparative facts (records, runs, running totals) for a monthly line",
     "narrative_hs_group": "LLM-scaffolded lead",
 }
 
