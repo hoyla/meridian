@@ -258,6 +258,37 @@ _INFORMATIONAL: dict[str, SourceCalendar] = {
 }
 
 
+# Lunar New Year's Day (the first day of the lunar year), by Gregorian year.
+# China's customs data is distorted around it: factories close for a week or
+# more, and the holiday moves between late January and mid February, so a
+# single January, February or March is not comparable with the same month a
+# year earlier when the holiday fell on a different side of the month end.
+# The portal's release preview states the two dates side by side (see
+# release_brief.known_distortions). Calendar facts, not estimates: checked on
+# 2026-12-16 against the table at
+# https://www.travelchinaguide.com/essential/holidays/new-year/dates.htm.
+# Extend the table before 2031.
+LUNAR_NEW_YEAR: dict[int, date] = {
+    2019: date(2019, 2, 5),
+    2020: date(2020, 1, 25),
+    2021: date(2021, 2, 12),
+    2022: date(2022, 2, 1),
+    2023: date(2023, 1, 22),
+    2024: date(2024, 2, 10),
+    2025: date(2025, 1, 29),
+    2026: date(2026, 2, 17),
+    2027: date(2027, 2, 6),
+    2028: date(2028, 1, 26),
+    2029: date(2029, 2, 13),
+    2030: date(2030, 2, 3),
+}
+
+
+def lunar_new_year(year: int) -> date | None:
+    """Lunar New Year's Day in `year`, or None outside the entered table."""
+    return LUNAR_NEW_YEAR.get(year)
+
+
 def has_calendar(source: str) -> bool:
     """True for sources that carry a probe expectation axis (eurostat, hmrc,
     gacc). Deliberately excludes informational cadences (gacc_bulletin)."""

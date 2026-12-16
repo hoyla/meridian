@@ -361,13 +361,19 @@ class _Item:
     obs_ids: tuple
 
 
-def _scan_since(earlier: list[_Item], anchor_value: float, direction: str):
+def _scan_since(earlier: list[_Item], anchor_value: float, direction: str,
+                *, nonneg: bool = False):
     """Walk back from the anchor to the most recent entry that beats it.
 
     A combined January-February entry stops the scan when its monthly mean
     already beats (or equals) the anchor: one of the two months was then at
     least that high (or low). Otherwise it cannot be compared month by month
-    and is skipped and reported. Returns (stop, ties, skipped)."""
+    and is skipped and reported, with one exception that is arithmetic, not
+    judgement: when the values cannot be negative (`nonneg`, a flow) and the
+    two months TOGETHER are no higher than the anchor, neither month alone
+    can have been higher, so the block is no obstacle to a "highest since"
+    and is not reported. (No such bound exists for a low, or for a balance.)
+    Returns (stop, ties, skipped)."""
     if direction == "high":
         def beats(a: float, b: float) -> bool:
             return a > b
@@ -388,6 +394,8 @@ def _scan_since(earlier: list[_Item], anchor_value: float, direction: str):
             if beats(it.cmp, anchor_value) or it.cmp == anchor_value:
                 stop = it
                 break
+            if direction == "high" and nonneg and it.value <= anchor_value:
+                continue
             skipped.append(it)
     return stop, ties, skipped
 
@@ -576,6 +584,53 @@ class _Calc:
             "printed_pct": printed,
         }
 
+    def _trailing_sum(self, end: date, n: int = 12) -> float | None:
+        """Sum of the `n` calendar months ending at `end`, or None when a
+        month is not held or the window would cut a combined
+        January-February figure in half."""
+        total = 0.0
+        k = 0
+        while k < n:
+            m = month_add(end, -k)
+            p = self.s.by_period.get(m)
+            if p is None:
+                feb = self.s.by_period.get(date(m.year, 2, 1)) if m.month == 1 else None
+                if feb is not None and feb.months == 2 and k > 0:
+                    # January sits inside the combined figure already added.
+                    k += 1
+                    continue
+                return None
+            if p.months == 2 and k == n - 1:
+                return None
+            total += p.value
+            k += 1
+        return total
+
+    def rolling_block(self) -> dict | None:
+        """The twelve months ending at the anchor against the twelve before:
+        the slow figure that gives a single month its context. A sum of the
+        monthly figures in `series`, so it is cited by its month range."""
+        a = self.a
+        cur = self._trailing_sum(a.period)
+        if cur is None:
+            return None
+        prior = self._trailing_sum(month_add(a.period, -12))
+        pct = None
+        if prior is not None and prior != 0 and not (
+            self.s.kind == "balance" and (prior > 0) != (cur > 0)
+        ):
+            pct = (cur - prior) / abs(prior)
+        return {
+            "months": 12,
+            "start": month_add(a.period, -11).isoformat(),
+            "end": a.period.isoformat(),
+            "value": cur,
+            "prior_value": prior,
+            "abs": (cur - prior) if prior is not None else None,
+            "pct": pct,
+            "how": "sum_of_months",
+        }
+
     # -- facts: extremes ----------------------------------------------------
 
     def _missing_between(self, start_exclusive: date, end_exclusive: date) -> list[str]:
@@ -623,7 +678,8 @@ class _Calc:
         singles = [i for i in items if i.months == 1]
         out = []
         for direction in ("high", "low"):
-            stop, ties, skipped = _scan_since(items, a.value, direction)
+            stop, ties, skipped = _scan_since(
+                items, a.value, direction, nonneg=self.s.kind == "flow")
             window_record = stop is None
             if window_record:
                 span = self.window_months()
@@ -651,6 +707,7 @@ class _Calc:
                     text = f"the {words} in {self.held_since()}"
                 else:
                     text = f"the {words} in the {self.window_months()} months of data held"
+                core = text
                 if runner is not None:
                     label = "high" if direction == "high" else "low"
                     if self.s.kind == "balance":
@@ -670,9 +727,18 @@ class _Calc:
                     )
                 else:
                     text = f"the {words} since {fmt_month(stop.period)} ({self.describe(stop.value)})"
+                core = text
                 evidence.append(_evidence(stop.period, stop.value, stop.obs_ids,
                                           "last_beaten_by", months=stop.months))
                 notable = span >= NOTABLE_SPAN_MONTHS
+            # `text` is the whole claim with every qualification. `text_short`
+            # leaves out only the note on combined January-February figures,
+            # which is the same for every line of a source: a page states it
+            # once (from `not_comparable`) instead of in each sentence.
+            # `text_core` is the claim alone (no runner-up), for a sentence
+            # that already carries several figures.
+            text_short = text + self._suffixes(ties, [], missing)
+            text_core = core + self._suffixes(ties, [], missing)
             text += self._suffixes(ties, skipped, missing)
             out.append({
                 "kind": "extreme",
@@ -692,6 +758,8 @@ class _Calc:
                 "missing_months": missing,
                 "notable": bool(notable),
                 "text": text,
+                "text_short": text_short,
+                "text_core": text_core,
                 "evidence": evidence,
             })
         return out
@@ -1163,9 +1231,11 @@ class _Calc:
                         f"of the {n} years held; the record is {self.money(rec)} "
                         f"in {rt['record_year']}{note}")
             notable = True
+            notable_reason = "full_year"
         elif rt["exceeded"]:
             text = (f"{thing} for {span} {year}, already above {rec_words}{note}")
             notable = True
+            notable_reason = "record_passed"
         else:
             share = rt.get("share_of_record") or 0.0
             left = rt["months_left"]
@@ -1179,7 +1249,16 @@ class _Calc:
                 when = f"December {year - 1}" if left == 1 else f"the same months of {year - 1}"
                 tail += f", against {self.money(last)} in {when}"
             text = (f"{thing} for {span} {year}, {share * 100:.0f}% of {rec_words}; {tail}{note}")
-            notable = share >= RUNNING_TOTAL_NOTABLE_SHARE
+            # Notable when the total is already close to the record, or when
+            # the same remaining months a year earlier would be enough to
+            # pass it (89% with two months left can be nearer a record than
+            # 95% with one). The second test is arithmetic on stored figures,
+            # not a forecast, and the sentence states both numbers.
+            sign = 1.0 if cur > 0 else -1.0
+            on_pace = last is not None and (last - rt["needed"]) * sign >= 0
+            notable = share >= RUNNING_TOTAL_NOTABLE_SHARE or on_pace
+            notable_reason = ("share_of_record" if share >= RUNNING_TOTAL_NOTABLE_SHARE
+                              else "last_years_remaining_months" if on_pace else None)
         evidence = [
             _evidence(a.period, cur, rt["obs_ids"], "cumulative_to_anchor", months=a.period.month),
             _evidence(date(rt["record_year"], 12, 1), rec, rt["record_obs_ids"],
@@ -1199,6 +1278,7 @@ class _Calc:
             "how": rt["how"],
             "rarity_months": 0,
             "notable": bool(notable),
+            "notable_reason": notable_reason,
             "text": text,
             "evidence": evidence,
         }]
@@ -1472,6 +1552,7 @@ class _Calc:
                 "yoy_previous": self.yoy_previous_block(),
                 "two_year": two_year,
                 "cumulative": self.cumulative_block(),
+                "rolling_12m": self.rolling_block(),
             },
             "jan_feb": self.jan_feb_block(),
             "running_total": rt,
@@ -1540,6 +1621,12 @@ FIXED_PLACES = ("world", "eu", "uk", "us")
 # China "exports" to them moves on elsewhere. They keep their facts but are
 # never candidates for the standout.
 ENTREPOT_ISO2 = ("HK", "MO")
+
+# Blocs that contain most of the other partners (RCEP holds ASEAN, Japan,
+# South Korea, Australia and New Zealand; Belt and Road holds much of the
+# world). Their facts are stored like any line's, but they are left out of
+# the ranked lists on a page: a record there repeats its members' records.
+OVERLAPPING_AGGREGATES = ("rcep", "belt_road")
 
 # GACC changed some partner labels over time. A label listed here is read as
 # an older spelling of the line named by the key. Only spellings confirmed in
@@ -2741,13 +2828,17 @@ def ranked_facts(basis: dict, *, notable_only: bool = True) -> list[dict]:
 
 def qualifies_as_unusual(detail: dict) -> bool:
     """The rule for the "unusual this month" list: a line without a fixed
-    place, not an entrepot, a flow (not a balance), above the value floor,
-    whose figure or growth rate is the highest or lowest for at least
-    NOTABLE_SPAN_MONTHS, or which broke a run of at least NOTABLE_BREAK_AFTER."""
+    place, not an entrepot, not a bloc that overlaps most other partners, a
+    flow (not a balance), above the value floor, whose figure or growth rate
+    is the highest or lowest for at least NOTABLE_SPAN_MONTHS, or which broke
+    a run of at least NOTABLE_BREAK_AFTER."""
     promo = detail.get("promotion") or {}
     if promo.get("fixed_place") or promo.get("entrepot") or not promo.get("floor_met"):
         return False
-    if (detail.get("series") or {}).get("flow") == "balance":
+    series = detail.get("series") or {}
+    if series.get("flow") == "balance":
+        return False
+    if (series.get("entity") or {}).get("aggregate_kind") in OVERLAPPING_AGGREGATES:
         return False
     basis = (detail.get("bases") or {}).get(detail.get("primary_basis")) or {}
     return bool(unusual_facts(basis))

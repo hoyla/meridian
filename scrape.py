@@ -1555,6 +1555,20 @@ def main() -> None:
                         "kind, lines that would reach the 'unusual' list) and the "
                         "GACC labels and headline-table months held. Writes nothing. "
                         "This is the calibration step for the thresholds.")
+    p.add_argument("--brief-dry-run", action="store_true",
+                   help="Compute the comparative facts in memory and print what "
+                        "both tabs would say first: the five lines, the fixed "
+                        "places, the unusual list, the drivers split, the swings "
+                        "since the last read and the release preview, then a "
+                        "month-by-month count of the unusual list. Writes nothing "
+                        "and stores no finding. Use it to read the wording and "
+                        "check the selection rules on real data.")
+    p.add_argument("--brief-months", type=int, default=12, metavar="N",
+                   help="For --brief-dry-run: months in the calibration table "
+                        "(default 12).")
+    p.add_argument("--brief-period", type=str, default=None, metavar="YYYY-MM",
+                   help="For --brief-dry-run: the month to print instead of the "
+                        "latest held.")
     p.add_argument("--llm-model", metavar="NAME", default=None,
                    help=f"Ollama model name for --analyse llm-framing. Default: "
                         f"{llm_framing.DEFAULT_OLLAMA_MODEL}")
@@ -2386,6 +2400,17 @@ def main() -> None:
         # dupes make 2017-18 unreliable).
         counts = anomalies.detect_china_all_goods_share()
         log.info("China all-goods share analysis: %s", counts)
+        return
+
+    if args.brief_dry_run:
+        # What both tabs would say first, from facts computed in memory.
+        # Read connections only; no finding is stored.
+        import release_brief
+        period = None
+        if args.brief_period:
+            y, m = args.brief_period.split("-")
+            period = date(int(y), int(m), 1)
+        print(release_brief.dry_run_report(months=args.brief_months, period=period))
         return
 
     if args.analyse == "comparative-facts":
