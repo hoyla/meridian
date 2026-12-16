@@ -66,23 +66,24 @@ echo "months: $MONTHS"
 
 ERR="$(mktemp)"
 trap 'rm -f "$ERR"' EXIT
-# run TITLE COMMAND...   prints the command's stdout.
-# FIRST_PART=1 run ...   prints it only as far as the "Fixed places" heading,
-#                        for a month where only the opening lines are wanted.
-run() {
-    local title="$1"
-    shift
+# run_cmd MODE TITLE COMMAND...   prints the command's stdout.
+# MODE "all" prints everything; MODE "first" prints only as far as the
+# "Fixed places" heading, for a month where only the opening lines are wanted.
+run_cmd() {
+    local mode="$1"
+    local title="$2"
+    shift 2
     echo
     echo "################ $title"
     local code
-    if [ "${FIRST_PART:-0}" = "1" ]; then
+    if [ "$mode" = "first" ]; then
         "$@" 2>"$ERR" | sed -n '1,/^Fixed places/p'
         code=${PIPESTATUS[0]}
     else
         "$@" 2>"$ERR"
         code=$?
     fi
-    if [ $code -ne 0 ]; then
+    if [ "$code" -ne 0 ]; then
         echo "---- exit $code; last lines of stderr:"
         tail -n 25 "$ERR"
     fi
@@ -92,17 +93,17 @@ run() {
     fi
 }
 
-run "comparative facts, dry run" \
+run_cmd all "comparative facts, dry run" \
     "$PY" scrape.py --analyse comparative-facts --facts-dry-run --facts-anchors "$MONTHS"
-run "release brief, latest month" \
+run_cmd all "release brief, latest month" \
     "$PY" scrape.py --brief-dry-run --brief-months "$MONTHS"
-FIRST_PART=1 run "release brief, January and February 2025 together (a combined release)" \
+run_cmd first "release brief, January and February 2025 together (a combined release)" \
     "$PY" scrape.py --brief-dry-run --brief-period 2025-02 --brief-months 1
-FIRST_PART=1 run "release brief, February 2026 (year-earlier month inside a combined release)" \
+run_cmd first "release brief, February 2026 (year-earlier month inside a combined release)" \
     "$PY" scrape.py --brief-dry-run --brief-period 2026-02 --brief-months 1
-run "GACC snapshot replay, dry run" \
+run_cmd all "GACC snapshot replay, dry run" \
     "$PY" scrape.py --gacc-replay-snapshots --dry-run
-run "inventory" \
+run_cmd all "inventory" \
     "$PY" scripts/readonly_inventory.py
 echo
 echo "################ done"
