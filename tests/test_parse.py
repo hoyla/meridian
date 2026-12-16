@@ -72,21 +72,47 @@ def test_metadata_handles_full_month_name():
         assert m, f"failed to match: {title!r}"
 
 
-def test_metadata_accepts_dd_mm_yyyy_publication_date():
-    """2018-era release pages render the publication date as DD/MM/YYYY rather
-    than the modern YYYY/MM/DD; both formats must parse so the historical
-    backfill captures the correct pub_date instead of dropping it."""
+def test_metadata_reads_old_publication_dates_month_first():
+    """Pages published up to early 2020 print the date as MM/DD/YYYY, not the
+    modern YYYY/MM/DD. Until 2026-12-16 the parser read them day-first, which
+    gave a wrong date whenever the day was 12 or less and no date otherwise.
+    Each case here is a date printed on a real page:
+      07/12/2019  June 2019 headline totals, released 12 July 2019
+      01/14/2020  December 2019 headline totals (there is no month 14)
+      03/07/2020  January-February 2020 headline totals, released 7 March 2020
+      08/08/2018  July 2018 by-country table (the same either way round)
+    """
+    from bs4 import BeautifulSoup
+    from parse import extract_metadata
+
+    for printed, expected in [
+        ("07/12/2019", date(2019, 7, 12)),
+        ("01/14/2020", date(2020, 1, 14)),
+        ("03/07/2020", date(2020, 3, 7)),
+        ("08/08/2018", date(2018, 8, 8)),
+    ]:
+        html = f"""
+        <html><body>
+          <div class="atcl-ttl">China's Total Export & Import Values by Country/Region, July 2018 (in CNY)</div>
+          <div class="atcl-date">{printed}</div>
+        </body></html>
+        """
+        meta = extract_metadata(BeautifulSoup(html, "lxml"), "http://example/x.html")
+        assert meta.publication_date == expected, printed
+
+
+def test_metadata_unreadable_publication_date_is_none_not_a_guess():
     from bs4 import BeautifulSoup
     from parse import extract_metadata
 
     html = """
     <html><body>
-      <div class="atcl-ttl">China's Total Export & Import Values by Country/Region, July 2018 (in CNY)</div>
-      <div class="atcl-date">08/08/2018</div>
+      <div class="atcl-ttl">(4) China's Total Export & Import Values by Country/Region, Mar 2026 (in CNY)</div>
+      <div class="atcl-date">14 January 2020</div>
     </body></html>
     """
     meta = extract_metadata(BeautifulSoup(html, "lxml"), "http://example/x.html")
-    assert meta.publication_date == date(2018, 8, 8)
+    assert meta.publication_date is None
 
 
 def test_metadata_handles_2018_historical_formats():
@@ -250,7 +276,10 @@ def test_metadata_2018_section4_against_real_fixture():
     assert meta.section_number == 4
     assert meta.currency == "CNY"
     assert meta.period == date(2018, 1, 1)
-    assert meta.publication_date == date(2018, 8, 3)
+    # The page prints "03/08/2018": 8 March 2018, the day GACC released its
+    # January and February 2018 figures. (Read day-first, as this test
+    # expected until 2026-12-16, it would be 3 August 2018.)
+    assert meta.publication_date == date(2018, 3, 8)
 
 
 def test_metadata_extraction():

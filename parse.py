@@ -270,9 +270,21 @@ def extract_metadata(
     pub_date_el = soup.find("div", class_="atcl-date")
     if pub_date_el:
         raw = pub_date_el.get_text(strip=True)
-        # Modern releases use YYYY/MM/DD; 2018-era historical releases use
-        # DD/MM/YYYY. Try both before warning.
-        for fmt in ("%Y/%m/%d", "%d/%m/%Y"):
+        # Modern releases use YYYY/MM/DD. Pages published up to early 2020
+        # use MM/DD/YYYY (US order), not DD/MM/YYYY as this parser assumed
+        # until 2026-12-16. The evidence is the pages whose second field
+        # exceeds 12, or whose date is known independently:
+        #   "01/14/2020" — December 2019 totals (GACC released them on
+        #                  14 January 2020; there is no month 14)
+        #   "07/23/2019", "03/15/2019" — June / January 2019 tables
+        #   "07/12/2019" — June 2019 totals, released 12 July 2019
+        #   "06/10/2019" — May 2019 major exports, released 10 June 2019
+        #   "03/07/2020" — Jan–Feb 2020 totals, released 7 March 2020
+        #   "03/08/2018" — Jan 2018 by-country, released 8 March 2018
+        # Reading these day-first gave a wrong date whenever the day was 12
+        # or less (12 July read as 7 December) and no date otherwise.
+        # See dev_notes/2026-12-16-comparative-facts-and-published-figures.md.
+        for fmt in ("%Y/%m/%d", "%m/%d/%Y"):
             try:
                 pub_date = datetime.strptime(raw, fmt).date()
                 break
