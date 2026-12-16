@@ -7,7 +7,14 @@ by status, stored pages with no parser, GACC observations by shape, and the
 latest China-EU mirror gaps.
 
 It runs SELECT statements only, on a connection opened read-only, and
-changes nothing. Run it through scripts/readonly_dry_run.sh, or directly:
+changes nothing. Each statement is stopped by Postgres after
+STATEMENT_TIMEOUT and reported as FAILED, and each table is printed as soon
+as it is read, so a slow statement can neither run on unnoticed nor hide
+which one it is. (The first version of query 11 had neither guard: on the
+production database on 2026-12-16 it ran for 25 minutes on one core, because
+its correlated subquery was evaluated per row of `observations`, and had to
+be cancelled by hand.) Run it through scripts/readonly_dry_run.sh, or
+directly:
 
     DATABASE_URL=... python scripts/readonly_inventory.py
 """
@@ -15,26 +22,31 @@ import os
 
 import psycopg2
 
+STATEMENT_TIMEOUT = "60s"
+
 conn = psycopg2.connect(os.environ["DATABASE_URL"])
 conn.set_session(readonly=True, autocommit=True)
 cur = conn.cursor()
+# A session setting, not a write: allowed on a read-only connection.
+cur.execute("SET statement_timeout = %s", (STATEMENT_TIMEOUT,))
 
 
 def show(title, sql):
-    print(f"\n-- {title}")
+    print(f"\n-- {title}", flush=True)
     try:
         cur.execute(sql)
     except Exception as e:  # report and carry on with the next query
-        print(f"FAILED: {type(e).__name__}: {str(e).strip().splitlines()[0]}")
+        print(f"FAILED: {type(e).__name__}: {str(e).strip().splitlines()[0]}", flush=True)
         return
     print(" | ".join(d[0] for d in cur.description))
     rows = cur.fetchall()
     for row in rows:
         print(" | ".join("" if v is None else str(v) for v in row))
-    print(f"({len(rows)} rows)")
+    print(f"({len(rows)} rows)", flush=True)
 
 
 show("1. session is read-only", "SHOW transaction_read_only")
+show("1b. statement timeout in force", "SHOW statement_timeout")
 
 show("2. releases held, by source",
      """SELECT source, count(*) AS releases, min(period) AS first_period,
@@ -94,14 +106,21 @@ show("10. GACC pages with a stored snapshot but no parser, by year fetched",
          WHERE r.status = 'no_parser' AND s.url LIKE '%customs.gov.cn%'
          GROUP BY 1 ORDER BY 1""")
 
-show("11. GACC observations by section, currency, period kind and flow",
-     """SELECT rel.section_number, rel.currency, o.period_kind, o.flow,
-               count(*) AS observations, count(DISTINCT rel.period) AS periods,
-               min(rel.period) AS first_period, max(rel.period) AS last_period
-          FROM observations o JOIN releases rel ON rel.id = o.release_id
-         WHERE rel.source = 'gacc' AND o.version_seen = (
-               SELECT max(o2.version_seen) FROM observations o2
-                WHERE o2.release_id = o.release_id)
+# The GACC releases are picked first (a few hundred rows) and their
+# observations reached through idx_obs_release, so the statement never walks
+# the Eurostat and HMRC rows that make up most of `observations`. Rows of
+# every stored version are counted: picking the latest version per cell needs
+# a per-row lookup, which is what made the first version of this query run
+# away.
+show("11. GACC observation rows (all stored versions) by section, currency, period kind and flow",
+     """WITH g AS MATERIALIZED (
+            SELECT id, section_number, currency, period
+              FROM releases WHERE source = 'gacc')
+        SELECT g.section_number, g.currency, o.period_kind, o.flow,
+               count(*) AS observation_rows, count(DISTINCT g.period) AS periods,
+               min(g.period) AS first_period, max(g.period) AS last_period,
+               max(o.version_seen) AS highest_version
+          FROM g JOIN observations o ON o.release_id = g.id
          GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4""")
 
 show("12. China-EU mirror gap, live findings, latest 14 months",
@@ -116,5 +135,48 @@ show("12. China-EU mirror gap, live findings, latest 14 months",
          WHERE superseded_at IS NULL AND subkind = 'mirror_gap'
            AND detail->'aggregate'->>'kind' = 'eu_bloc'
          ORDER BY detail->'fx'->>'rate_date' DESC LIMIT 14""")
+
+show("13. GACC by-country months where one currency's release is missing or holds under half the other's rows",
+     """WITH g AS MATERIALIZED (
+            SELECT id, currency, period FROM releases
+             WHERE source = 'gacc' AND section_number = 4),
+        n AS (
+            SELECT g.period, g.currency, count(DISTINCT g.id) AS releases,
+                   count(o.id) AS observation_rows
+              FROM g LEFT JOIN observations o ON o.release_id = g.id
+             GROUP BY 1, 2),
+        m AS (
+            SELECT period,
+                   coalesce(max(releases) FILTER (WHERE currency = 'USD'), 0) AS usd_releases,
+                   coalesce(max(observation_rows) FILTER (WHERE currency = 'USD'), 0) AS usd_rows,
+                   coalesce(max(releases) FILTER (WHERE currency = 'CNY'), 0) AS cny_releases,
+                   coalesce(max(observation_rows) FILTER (WHERE currency = 'CNY'), 0) AS cny_rows
+              FROM n GROUP BY 1)
+        SELECT * FROM m
+         WHERE usd_releases <> cny_releases
+            OR usd_rows * 2 < cny_rows OR cny_rows * 2 < usd_rows
+         ORDER BY period LIMIT 40""")
+
+show("14. every GACC release held for a month where one currency's by-country table is missing",
+     """WITH s4 AS (
+            SELECT period,
+                   count(*) FILTER (WHERE currency = 'USD') AS usd,
+                   count(*) FILTER (WHERE currency = 'CNY') AS cny
+              FROM releases WHERE source = 'gacc' AND section_number = 4
+             GROUP BY 1)
+        SELECT r.period, r.section_number, r.currency, r.release_kind, r.unit,
+               r.publication_date, r.id, r.source_url
+          FROM releases r JOIN s4 ON s4.period = r.period
+         WHERE r.source = 'gacc' AND (s4.usd = 0 OR s4.cny = 0)
+         ORDER BY r.period, r.section_number, r.currency LIMIT 60""")
+
+show("15. GACC scrape runs refused for a currency and unit that disagree (latest 10)",
+     """SELECT id, started_at::date AS run_date, status, source_url,
+               left(coalesce(error_message, ''), 160) AS error
+          FROM scrape_runs
+         WHERE source_url LIKE '%customs.gov.cn%'
+           AND status = 'failed'
+           AND (error_message ILIKE '%unit%' OR error_message ILIKE '%currency%')
+         ORDER BY started_at DESC LIMIT 10""")
 
 conn.close()

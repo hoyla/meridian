@@ -763,6 +763,8 @@ def _section1_read_table(table, *, combined: bool, url: str) -> dict | None:
             | year-on-year % (1-to-N)
     Combined January-February release, 3 cells per row:
       label | 1-to-2 | year-on-year %
+    Trailing cells with no text beyond those widths are layout spacers and
+    are ignored (and counted, for the stored row).
     """
     expected_cells = 3 if combined else 6
     expected_rates = ["yoy"] if combined else ["mom", "yoy", "yoy"]
@@ -795,6 +797,14 @@ def _section1_read_table(table, *, combined: bool, url: str) -> dict | None:
         if flow in rows:
             log.warning("Section 1 page %s repeats the %r row in one table", url, flow)
             return None
+        # Some pages close every row with a zero-width spacer cell (the
+        # January-February 2023 pages do). A trailing cell with no text is
+        # dropped only while the row is wider than expected, so an empty cell
+        # in a row of the right width still fails the number check below.
+        dropped = 0
+        while len(cells) > expected_cells and not _cell_text(cells[-1]):
+            cells = cells[:-1]
+            dropped += 1
         if len(cells) != expected_cells:
             log.warning(
                 "Section 1 page %s: %r row has %d cells, expected %d for a %s release",
@@ -807,7 +817,8 @@ def _section1_read_table(table, *, combined: bool, url: str) -> dict | None:
         except ValueError:
             log.warning("Section 1 page %s: non-numeric cell in the %r row", url, flow)
             return None
-        rows[flow] = {"raw_label": _cell_text(cells[0]), "values": values}
+        rows[flow] = {"raw_label": _cell_text(cells[0]), "values": values,
+                      "trailing_empty_cells_dropped": dropped}
 
     if not rows:
         return None
@@ -904,6 +915,10 @@ def _parse_section_1_totals(
             "table_index": table_index,
             "tables_with_totals": len(readings),
         }
+        if row.get("trailing_empty_cells_dropped"):
+            # Recorded only where it happened, so rows parsed from every
+            # other page keep the source_row they already have.
+            common["trailing_empty_cells_dropped"] = row["trailing_empty_cells_dropped"]
         if meta.is_jan_feb_combined:
             cumulative, yoy = values
             source_row = {

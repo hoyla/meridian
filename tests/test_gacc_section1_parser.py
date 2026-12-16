@@ -3,7 +3,7 @@ of China's trade with the world (total, exports, imports, balance; month and
 cumulative; GACC's own printed growth rates). Parsed since 2026-12-16; see
 dev_notes/2026-12-16-comparative-facts-and-published-figures.md.
 
-Fixtures are three real pages, each kept as the article block of the page as
+Fixtures are four real pages, each kept as the article block of the page as
 a page-reader service returned it on 2026-12-16 (provenance is in a comment
 at the top of each file; they are not byte-identical to stored snapshots):
 
@@ -12,6 +12,11 @@ at the top of each file; they are not byte-identical to stored snapshots):
                   in the column headers
   janfeb2020_cny  combined January-February release, the table printed twice
                   on the page, a negative balance
+  janfeb2023_usd  combined January-February release whose every row ends in
+                  a zero-width empty cell, with a YYYY/MM/DD date. The read-
+                  only replay of production's stored pages on 2026-12-16
+                  reported this page (and its yuan twin) as the only two
+                  headline pages the parser could not read.
 
 Synthetic HTML is used only for the failure shapes no real page shows, and is
 built by editing a real fixture so that everything else stays true to source.
@@ -36,7 +41,9 @@ FIXTURES = Path(__file__).parent / "fixtures"
 NOV2026 = "release_section1_totals_nov2026_usd.html"
 JUN2019 = "release_section1_totals_jun2019_usd.html"
 JANFEB2020 = "release_section1_totals_janfeb2020_cny.html"
+JANFEB2023 = "release_section1_totals_janfeb2023_usd.html"
 URLS = {
+    JANFEB2023: "http://english.customs.gov.cn/Statics/cee30b2c-db78-46b2-8416-b85550e79b9d.html",
     NOV2026: "http://english.customs.gov.cn/Statics/498f08eb-8264-4b09-b32f-2a9e356cf59f.html",
     JUN2019: "http://english.customs.gov.cn/Statics/c3a4d1c3-ca33-4d12-9e6c-afc13bb583dd.html",
     JANFEB2020: "http://english.customs.gov.cn/Statics/6e759864-240f-4968-bc6e-9c064cccc6bd.html",
@@ -151,6 +158,70 @@ def test_combined_january_february_release():
     assert row["cumulative_value"] == 20405.8
     assert row["published_cumulative_yoy_pct"] == -15.9
     assert parse.section1_floor_check(res.observations, m) is None
+
+
+def test_combined_release_with_a_trailing_spacer_cell_in_every_row():
+    """January-February 2023: each row is label | 1-to-2 | year-on-year % plus
+    a zero-width fourth cell with no text. The spacer is dropped, the three
+    real cells are read, and the stored row says a cell was dropped."""
+    res = _parse(JANFEB2023)
+    m = res.metadata
+    assert (m.section_number, m.currency, m.period) == (1, "USD", date(2023, 2, 1))
+    assert m.is_jan_feb_combined is True
+    assert m.unit == "USD 100 Million"
+    # Printed "2023/03/08": year first, unlike the 2019 and 2020 pages.
+    assert m.publication_date == date(2023, 3, 8)
+
+    assert {o["period_kind"] for o in res.observations} == {"cumulative_jan_feb"}
+    assert _by(res.observations, "cumulative_jan_feb") == {
+        "total": 8957.2, "export": 5063.0, "import": 3894.2, "balance": 1168.9,
+    }
+    rows = {o["flow"]: o["source_row"] for o in res.observations}
+    assert rows["export"]["published_cumulative_yoy_pct"] == -6.8
+    assert rows["import"]["published_cumulative_yoy_pct"] == -10.2
+    assert rows["balance"]["published_cumulative_yoy_pct"] is None
+    assert rows["export"]["header"] == ["Item | 1-to-2 | Year-on-Year %"]
+    assert {r["trailing_empty_cells_dropped"] for r in rows.values()} == {1}
+    assert parse.section1_floor_check(res.observations, m) is None
+    assert parse.release_floor_check(res.observations, m) is None
+
+
+def test_pages_without_spacer_cells_keep_the_source_row_they_had():
+    """The spacer count is recorded only where a cell was dropped, so a
+    re-parse of any other stored page yields the same source_row as before
+    (and the replay stays a no-op for rows already held)."""
+    for name in (NOV2026, JUN2019, JANFEB2020):
+        for o in _parse(name).observations:
+            assert "trailing_empty_cells_dropped" not in o["source_row"]
+
+
+def test_an_empty_value_cell_is_not_mistaken_for_a_spacer():
+    """Only cells BEYOND the expected width are dropped. Blank the value of
+    the 'Total Import' row on the 2023 page: the row keeps its three real
+    cells, the import value reads as absent rather than shifting the rate
+    into its place, and the arithmetic floor check refuses the page."""
+    html = _bytes(JANFEB2023).decode("utf-8")
+    assert html.count(">3,894.2&nbsp;<") == 1
+    html = html.replace(">3,894.2&nbsp;<", ">&nbsp;<")
+    res = parse.parse_html(html.encode("utf-8"), URLS[JANFEB2023])
+    values = _by(res.observations, "cumulative_jan_feb")
+    assert "import" not in values
+    assert values["export"] == 5063.0
+    reason = parse.section1_floor_check(res.observations, res.metadata)
+    assert reason is not None and "import" in reason
+
+
+def test_a_wider_row_whose_extra_cell_has_text_is_still_refused():
+    html = _bytes(JANFEB2023).decode("utf-8")
+    spacer = '''<td style="border:none;" width="0" height="19">
+				<br />
+			</td>'''
+    assert html.count(spacer) == 4
+    html = html.replace(spacer, '''<td style="border:none;" width="0" height="19">
+				7.7
+			</td>''', 1)
+    res = parse.parse_html(html.encode("utf-8"), URLS[JANFEB2023])
+    assert res.observations == []
 
 
 def test_table_printed_twice_is_read_once():

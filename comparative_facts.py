@@ -74,6 +74,12 @@ NOTABLE_SPAN_MONTHS = 24
 # when the window is at least this long. Guards against a false record from a
 # short window.
 MIN_WINDOW_FOR_RECORD_MONTHS = 36
+# A record in the data held that beats the previous one by less than this
+# share is worded as narrow and prints both figures to an extra decimal
+# place. First prints are revised, and a margin this small can reverse.
+# (Production, November 2026: China's surplus with the EU read "$34.8bn, the
+# largest ...; the previous high was a surplus of $34.8bn".)
+NARROW_RECORD_MARGIN = 0.005
 # A same-month comparison ("the lowest October") needs this many years.
 MIN_YEARS_SAME_MONTH = 5
 # A run of rises or falls is notable from this many periods. Three was
@@ -127,22 +133,25 @@ def fmt_month(d: date) -> str:
 _CURRENCY_PREFIX = {"USD": "$", "EUR": "€", "GBP": "£"}
 
 
-def fmt_money(value: float, currency: str, *, trim: bool = False) -> str:
+def fmt_money(value: float, currency: str, *, trim: bool = False,
+              extra: int = 0) -> str:
     """Magnitude of `value` in house style: '$117.5bn', '€1.16tn', '£6.79bn',
     '3.05tn yuan'. Always the absolute value; the sign is carried by the
     surrounding words (surplus/deficit, up/down). `trim` drops trailing
-    zeros, for round thresholds ('$100bn', not '$100.0bn')."""
+    zeros, for round thresholds ('$100bn', not '$100.0bn'). `extra` adds
+    decimal places, for two figures too close to tell apart otherwise
+    ('$34.83bn' against '$34.79bn')."""
     n = abs(float(value))
     if n >= 1e12:
-        num, unit = f"{n / 1e12:.2f}", "tn"
+        num, unit = f"{n / 1e12:.{2 + extra}f}", "tn"
     elif n >= 1e10:
-        num, unit = f"{n / 1e9:.1f}", "bn"
+        num, unit = f"{n / 1e9:.{1 + extra}f}", "bn"
     elif n >= 1e9:
-        num, unit = f"{n / 1e9:.2f}", "bn"
+        num, unit = f"{n / 1e9:.{2 + extra}f}", "bn"
     elif n >= 1e8:
-        num, unit = f"{n / 1e6:.0f}", "m"
+        num, unit = f"{n / 1e6:.{0 + extra}f}", "m"
     elif n >= 1e6:
-        num, unit = f"{n / 1e6:.1f}", "m"
+        num, unit = f"{n / 1e6:.{1 + extra}f}", "m"
     else:
         num, unit = f"{n:,.0f}", ""
     if trim and "." in num:
@@ -175,6 +184,19 @@ def ordinal(n: int) -> str:
     else:
         suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
     return f"{n}{suffix}"
+
+
+def missing_months_words(missing: list[str]) -> str:
+    """Months inside a comparison's span that are not held, named while
+    there are few enough to name: 'June 2025 is not held'."""
+    names = [fmt_month(date.fromisoformat(m)) for m in sorted(missing)]
+    if not names:
+        return ""
+    if len(names) == 1:
+        return f"{names[0]} is not held"
+    if len(names) <= 3:
+        return f"{', '.join(names[:-1])} and {names[-1]} are not held"
+    return f"{len(names)} months in between are not held"
 
 
 def round_rung(value: float) -> float | None:
@@ -668,8 +690,7 @@ class _Calc:
                 f"{years} cannot be compared month by month"
             )
         if missing:
-            n = len(missing)
-            bits.append(f"{n} month{'s' if n != 1 else ''} in between {'are' if n != 1 else 'is'} not held")
+            bits.append(missing_months_words(missing))
         return ("; " + "; ".join(bits)) if bits else ""
 
     def level_extremes(self) -> list[dict]:
@@ -706,6 +727,8 @@ class _Calc:
                           "obs_ids": sorted(set(r.obs_ids))}
             words = self._extreme_words(direction)
             evidence = [_evidence(a.period, a.value, a.obs_ids, "anchor")]
+            narrow = False
+            margin = None
             if window_record:
                 long_enough = self.window_months() >= MIN_WINDOW_FOR_RECORD_MONTHS
                 if long_enough:
@@ -715,12 +738,32 @@ class _Calc:
                 core = text
                 if runner is not None:
                     label = "high" if direction == "high" else "low"
-                    if self.s.kind == "balance":
+                    runner_month = fmt_month(date.fromisoformat(runner["period"]))
+                    if runner["value"]:
+                        margin = abs(a.value - runner["value"]) / abs(runner["value"])
+                    narrow = margin is not None and margin < NARROW_RECORD_MARGIN
+                    if narrow:
+                        # Print both figures at the first precision that
+                        # tells them apart (the usual one, then one and two
+                        # more decimal places); say so when none does.
+                        now_words = was_words = ""
+                        for extra in (0, 1, 2):
+                            now_words = fmt_money(a.value, self.w.currency, extra=extra)
+                            was_words = fmt_money(runner["value"], self.w.currency, extra=extra)
+                            if now_words != was_words:
+                                break
+                        core += ", by a narrow margin"
+                        if now_words != was_words:
+                            text = f"{core}: {now_words} against {was_words} in {runner_month}"
+                        else:
+                            text = (f"{core}: within {margin * 100:.2f}% of the previous "
+                                    f"{label}, in {runner_month}")
+                    elif self.s.kind == "balance":
                         text += (f"; the previous {label} was {self.describe(runner['value'])} "
-                                 f"in {fmt_month(date.fromisoformat(runner['period']))}")
+                                 f"in {runner_month}")
                     else:
                         text += (f"; the previous {label} was {self.money(runner['value'])} "
-                                 f"in {fmt_month(date.fromisoformat(runner['period']))}")
+                                 f"in {runner_month}")
                     evidence.append(_evidence(date.fromisoformat(runner["period"]),
                                               runner["value"], runner["obs_ids"], "previous_extreme"))
                 notable = long_enough
@@ -737,13 +780,14 @@ class _Calc:
                                           "last_beaten_by", months=stop.months))
                 notable = span >= NOTABLE_SPAN_MONTHS
             # `text` is the whole claim with every qualification. `text_short`
-            # leaves out only the note on combined January-February figures,
-            # which is the same for every line of a source: a page states it
-            # once (from `not_comparable`) instead of in each sentence.
-            # `text_core` is the claim alone (no runner-up), for a sentence
-            # that already carries several figures.
-            text_short = text + self._suffixes(ties, [], missing)
-            text_core = core + self._suffixes(ties, [], missing)
+            # leaves out the two notes that are normally the same for every
+            # line of a source: the combined January-February figures and the
+            # months not held. A page states each once (from `not_comparable`
+            # and `missing_months`) instead of in every sentence. `text_core`
+            # is the claim alone (no runner-up), for a sentence that already
+            # carries several figures.
+            text_short = text + self._suffixes(ties, [], [])
+            text_core = core + self._suffixes(ties, [], [])
             text += self._suffixes(ties, skipped, missing)
             out.append({
                 "kind": "extreme",
@@ -761,6 +805,8 @@ class _Calc:
                 "ties": [i.period.isoformat() for i in ties],
                 "not_comparable": [i.period.isoformat() for i in skipped],
                 "missing_months": missing,
+                "narrow": bool(narrow),
+                "margin_pct": margin if window_record else None,
                 "notable": bool(notable),
                 "text": text,
                 "text_short": text_short,
@@ -1251,8 +1297,13 @@ class _Calc:
                 tail = f"the remaining {left} months need more than {need} between them to pass it"
             last = rt.get("remaining_months_last_year")
             if last is not None:
+                # "Added", not "was": for GACC this is the difference between
+                # two published cumulatives, which is not exactly the month's
+                # own first figure because the later cumulative carries
+                # revisions (December 2025: $113.1bn added, against a first
+                # monthly figure of $114.1bn).
                 when = f"December {year - 1}" if left == 1 else f"the same months of {year - 1}"
-                tail += f", against {self.money(last)} in {when}"
+                tail += f"; {when} added {self.money(last)}"
             text = (f"{thing} for {span} {year}, {share * 100:.0f}% of {rec_words}; {tail}{note}")
             # Notable when the total is already close to the record, or, late
             # in the year, when the same remaining months a year earlier would
@@ -1444,8 +1495,15 @@ class _Calc:
                 if f0["state"] == "run":
                     n = f0["periods"]
                     same_word, other_word = f0["direction"], ("fall" if f0["direction"] == "rise" else "rise")
-                    text += (f". A {same_word} would be the {ordinal(n + 1)} in a row; "
-                             f"a {other_word} would be the first after {n} consecutive {same_word}s")
+                    # A run cut short by a comparison that cannot be made (a
+                    # month not held a year earlier, or the start of the
+                    # data) is a floor, not a count. Production, November
+                    # 2026: every dollar line read "the sixth in a row"
+                    # because June 2025 is not held in dollars.
+                    least = "at least " if f0.get("truncated") else ""
+                    text += (f". A {same_word} would be {least}the {ordinal(n + 1)} in a row; "
+                             f"a {other_word} would be the first after {least}{n} "
+                             f"consecutive {same_word}s")
             thresholds.append({
                 "kind": "yoy_sign", "value": prior.value, "text": text,
                 "obs_ids": sorted(set(prior.obs_ids)),
@@ -1643,6 +1701,16 @@ OVERLAPPING_AGGREGATES = ("rcep", "belt_road")
 # report_builder._PARTNER_CHART_REGIONS already unions).
 GACC_LABEL_HISTORY: dict[str, tuple[str, ...]] = {
     "United States (US)": ("United States",),
+    # The five below were listed by the read-only dry run against production
+    # on 2026-12-16 as labels held but attached to no line: the 2019 pages'
+    # spellings ("Incl:" marks a member listed under its bloc). They carry
+    # January to September 2019 for the four countries and the twelve months
+    # of 2019 for the UK.
+    "United Kingdom (UK)": ("United Kingdom",),
+    "Germany": ("Incl: Germany",),
+    "Vietnam": ("Incl: Vietnam",),
+    "Brazil": ("Incl: Brazil",),
+    "South Africa": ("Incl: South Africa",),
 }
 
 # GACC: "From February 1, 2020, the EU trade value does not include UK data,
@@ -2131,7 +2199,28 @@ def load_gacc_lines() -> tuple[list[Line], dict]:
                 continue
             n = sum(len(cells) for kinds in flows.values() for cells in kinds.values())
             seen_labels[label] = seen_labels.get(label, 0) + n
+    # Months inside a line's own span with no figure, by published currency.
+    # A gap removes the year-on-year rate twelve months later, restarts runs
+    # and is named beside every "since" claim that spans it, so it is worth
+    # seeing before it reaches a page. (Balances follow their two flows.)
+    gaps: dict[str, dict[str, int]] = {}
+    flow_lines: dict[str, int] = {}
+    for line in lines:
+        if line.flow == "balance":
+            continue
+        for ccy, series in line.bases.items():
+            flow_lines[ccy] = flow_lines.get(ccy, 0) + 1
+            m, last = series.points[0].period, series.points[-1].period
+            while m < last:
+                if not series.covers(m):
+                    by_month = gaps.setdefault(ccy, {})
+                    by_month[m.isoformat()] = by_month.get(m.isoformat(), 0) + 1
+                m = month_add(m, 1)
     inventory = {
+        "gacc_months_not_held": {
+            ccy: dict(sorted(by_month.items())) for ccy, by_month in sorted(gaps.items())
+        },
+        "gacc_flow_lines_by_currency": dict(sorted(flow_lines.items())),
         "gacc_labels_without_a_line": dict(sorted(seen_labels.items())),
         "gacc_headline_months": {
             ccy: sorted(
@@ -2767,6 +2856,24 @@ def detect_comparative_facts(
     return counts
 
 
+def gaps_report(inventory: dict) -> list[str]:
+    """Lines for a dry run: the months GACC partner lines lack inside their
+    own spans, by published currency."""
+    gaps = inventory.get("gacc_months_not_held")
+    if gaps is None:
+        return []
+    totals = inventory.get("gacc_flow_lines_by_currency") or {}
+    if not any(gaps.values()):
+        return ["GACC partner lines: no month is missing inside any line's own span."]
+    out = ["GACC months not held inside a line's own span (export and import "
+           "lines; a gap removes the year-on-year rate twelve months later, "
+           "restarts runs, and is named beside each \"since\" claim that spans it):"]
+    for ccy, by_month in gaps.items():
+        for month, n in by_month.items():
+            out.append(f"  {ccy} {month[:7]}: {n} of {totals.get(ccy, 0)} lines")
+    return out
+
+
 def format_dry_run(counts: dict) -> str:
     """The dry run as a table a person can read in a terminal: one row per
     month, then what the loaders did and did not use."""
@@ -2805,6 +2912,7 @@ def format_dry_run(counts: dict) -> str:
             lines.append(f"  {label!r}: {n} observations")
     else:
         lines.append("Every GACC partner label held is attached to a line.")
+    lines += gaps_report(inv)
     for ccy, months in (inv.get("gacc_headline_months") or {}).items():
         if months:
             lines.append(f"GACC headline table ({ccy}): {len(months)} months, "

@@ -137,7 +137,65 @@ def test_missing_months_inside_the_span_are_declared():
     b = compute_basis(Series(pts), date(2025, 8, 1), W_FLOW)
     (f,) = _facts(b, "extreme", direction="high")
     assert f["missing_months"] == ["2024-05-01", "2024-06-01"]
-    assert "2 months in between are not held" in f["text"]
+    # Named while there are few enough to name ...
+    assert "May 2024 and June 2024 are not held" in f["text"]
+    # ... and left to the page, which says it once, in the short forms.
+    assert "not held" not in f["text_short"]
+    assert "not held" not in f["text_core"]
+
+
+def test_many_missing_months_are_counted_not_listed():
+    assert cf.missing_months_words(["2025-06-01"]) == "June 2025 is not held"
+    assert cf.missing_months_words(["2025-06-01", "2023-01-01", "2024-03-01"]) == (
+        "January 2023, March 2024 and June 2025 are not held")
+    four = ["2023-01-01", "2023-02-01", "2024-03-01", "2025-06-01"]
+    assert cf.missing_months_words(four) == "4 months in between are not held"
+    assert cf.missing_months_words([]) == ""
+
+
+def test_a_record_by_a_narrow_margin_says_so_and_prints_both_figures():
+    """Production, November 2026: China's surplus with the EU was the largest
+    in data held by about 0.1%, and both months printed as '$34.8bn'. First
+    prints revise, so a margin under NARROW_RECORD_MARGIN is worded as
+    narrow, with an extra decimal place on both figures."""
+    values = [20e9] * 40 + [34.79e9, 30e9, 34.83e9]
+    w = Wording(subject="China's trade balance with the EU", currency="USD", kind="balance")
+    b = compute_basis(Series(_monthly(date(2023, 6, 1), values), kind="balance"),
+                      date(2026, 12, 1), w)
+    (f,) = _facts(b, "extreme", direction="high")
+    assert f["window_record"] is True and f["narrow"] is True
+    assert f["margin_pct"] == pytest.approx((34.83 - 34.79) / 34.79)
+    assert f["text"] == ("the largest monthly surplus in first-release data held since "
+                         "June 2023, by a narrow margin: $34.83bn against $34.79bn in "
+                         "October 2026")
+    assert f["text_core"] == ("the largest monthly surplus in first-release data held "
+                              "since June 2023, by a narrow margin")
+    assert f["notable"] is True          # still a record; the wording carries the caution
+
+
+def test_a_narrow_record_keeps_the_usual_precision_when_that_already_differs():
+    values = [200e9] * 40 + [288.0e9, 289.0e9]           # 0.35% apart
+    b = compute_basis(Series(_monthly(date(2023, 6, 1), values)), date(2026, 11, 1), W_FLOW)
+    (f,) = _facts(b, "extreme", direction="high")
+    assert f["narrow"] is True
+    assert f["text"].endswith("by a narrow margin: $289.0bn against $288.0bn in October 2026")
+
+
+def test_a_clear_record_is_not_called_narrow():
+    values = [20e9] * 40 + [30e9, 34.83e9]
+    b = compute_basis(Series(_monthly(date(2023, 6, 1), values)), date(2026, 11, 1), W_FLOW)
+    (f,) = _facts(b, "extreme", direction="high")
+    assert f["narrow"] is False
+    assert "narrow" not in f["text"] and "the previous high was" in f["text"]
+
+
+def test_a_margin_too_small_to_print_is_given_as_a_percentage():
+    values = [20e9] * 40 + [34.8300e9, 34.8301e9]
+    b = compute_basis(Series(_monthly(date(2023, 6, 1), values)), date(2026, 11, 1), W_FLOW)
+    (f,) = _facts(b, "extreme", direction="high")
+    assert f["narrow"] is True
+    assert f["text"].endswith("by a narrow margin: within 0.00% of the previous high, "
+                              "in October 2026")
 
 
 def test_balance_extremes_are_worded_by_sign():
@@ -313,7 +371,7 @@ def test_eu_running_total_measures_against_the_2022_record_year(eu_rows):
     assert rt["exceeded"] is False
     (f,) = _facts(b, "running_total")
     assert "89% of the full-year record deficit of €397.8bn in 2022" in f["text"]
-    assert "against €59.1bn in the same months of 2025" in f["text"]
+    assert "; the same months of 2025 added €59.1bn" in f["text"]
 
 
 def test_eu_imports_streak_and_thresholds_for_the_next_release(eu_rows):
@@ -331,6 +389,23 @@ def test_eu_imports_streak_and_thresholds_for_the_next_release(eu_rows):
     assert "A rise would be the 13th in a row" in by_kind["yoy_sign"]["text"]
     assert "the first after 12 consecutive rises" in by_kind["yoy_sign"]["text"]
     assert by_kind["base_effect"]["text"].startswith("the comparison month, November 2025, was itself up")
+
+
+def test_a_run_cut_short_by_a_month_not_held_is_a_floor_in_the_preview():
+    """Production, November 2026: June 2025 is not held in dollars, so June
+    2026 has no year-on-year rate and every run restarts in July 2026. The
+    run is then 'at least' five long, and the threshold for the next month
+    must not call a sixth rise 'the sixth in a row'."""
+    start = date(2023, 1, 1)
+    pts = [Point(month_add(start, i), 100.0 * (1.02 ** i)) for i in range(47)]   # to Nov 2026
+    pts = [p for p in pts if p.period != date(2025, 6, 1)]
+    b = compute_basis(Series(pts), date(2026, 11, 1), W_FLOW)
+    (st,) = _facts(b, "streak")
+    assert st["periods"] == 5 and st["truncated"] is True
+    assert st["text"] == "at least the fifth consecutive monthly rise on a year earlier"
+    by_kind = {t["kind"]: t for t in b["next_release"]["thresholds"]}
+    assert ("A rise would be at least the sixth in a row; a fall would be the first "
+            "after at least 5 consecutive rises") in by_kind["yoy_sign"]["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -522,8 +597,8 @@ def test_running_total_uses_the_published_cumulative_and_names_what_december_nee
     assert f["notable"] is True                      # 98% of the record
     assert f["text"] == (
         "a surplus of $1.16tn for January to November 2026, 98% of the full-year record "
-        "surplus of $1.19tn in 2025; December needs more than $29.5bn to pass it, "
-        "against $113.2bn in December 2025 (preliminary cumulative figures)"
+        "surplus of $1.19tn in 2025; December needs more than $29.5bn to pass it; "
+        "December 2025 added $113.2bn (preliminary cumulative figures)"
     )
     by_kind = {t["kind"]: t for t in b["next_release"]["thresholds"]}
     assert by_kind["record_year"]["value"] == pytest.approx(29.47e9)

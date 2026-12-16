@@ -45,6 +45,11 @@ UNUSUAL_CAP = 6
 FIXED_NOTES_CAP = 3
 # Partner lines named in the drivers sentence (the table carries them all).
 DRIVERS_IN_SENTENCE = 3
+# The largest move against the total is named in the drivers sentence only
+# when it is at least this share of the total change. Below it the sentence
+# says how few partners moved the other way instead. (Production, November
+# 2026: "exports to Australia fell by $142m" beside a $99.4bn rise.)
+DRIVERS_AGAINST_MIN_SHARE = 0.02
 # "Since the last read": swings listed after the fixed rows.
 SINCE_LAST_OTHERS = 6
 # A base effect is mentioned before the next release when the comparison
@@ -365,19 +370,29 @@ def short_text(fact: dict) -> str:
 
 
 def combined_months_note(facts: list[dict]) -> str:
-    """The one sentence that replaces the per-fact note on GACC's combined
-    January-February figures, for the facts a block actually shows. Empty
-    when none of them skipped a combined figure."""
+    """The note that replaces two per-fact qualifications, for the facts a
+    block actually shows: GACC's combined January-February figures, which
+    cannot be compared month by month, and months that are not held at all.
+    Empty when none of the facts skipped either."""
+    out = []
     years = sorted({p[:4] for f in facts for p in (f.get("not_comparable") or [])})
-    if not years:
-        return ""
-    span = years[0] if len(years) == 1 else f"{years[0]} to {years[-1]}"
-    if len(years) > 2 and len(years) != int(years[-1]) - int(years[0]) + 1:
-        span = ", ".join(years[:-1]) + " and " + years[-1]
-    return ("Highs and lows compare months published on their own. GACC's "
-            f"combined January–February figures ({span}) cannot be compared "
-            "month by month, so a higher or lower single month inside one of "
-            "them would not show.")
+    if years:
+        span = years[0] if len(years) == 1 else f"{years[0]} to {years[-1]}"
+        if len(years) > 2 and len(years) != int(years[-1]) - int(years[0]) + 1:
+            span = ", ".join(years[:-1]) + " and " + years[-1]
+        out.append("Highs and lows compare months published on their own. GACC's "
+                   f"combined January–February figures ({span}) cannot be compared "
+                   "month by month, so a higher or lower single month inside one of "
+                   "them would not show.")
+    # Months with no figure at all inside a comparison's span. The stored
+    # facts name them one by one; a page says it once.
+    missing = sorted({m for f in facts for m in (f.get("missing_months") or [])})
+    if missing:
+        words = cf.missing_months_words(missing)
+        out.append(f"{words[0].upper()}{words[1:]}, so "
+                   f"{'it is' if len(missing) == 1 else 'they are'} in none of "
+                   "these comparisons.")
+    return " ".join(out)
 
 
 def fact_sentence(f: Fact, fact: dict | None, *, core: bool = False) -> str:
@@ -433,14 +448,18 @@ def _figure_and_rate(s: str, f: Fact, *, previous: bool) -> str:
 
 def flow_sentence(f: Fact, *, subject: str | None = None, when: bool = True,
                   previous: bool = True, lead: bool = True,
-                  core: bool = False) -> str:
+                  core: bool = False, aside: str = "") -> str:
     """'China's exports were $429.7bn in November 2026, up 30.2% on a year
-    earlier after 35.2% in October: the highest monthly figure in ...'"""
+    earlier after 35.2% in October: the highest monthly figure in ...'
+    `aside` is a bracket placed straight after the rate it qualifies (the
+    same rate in another currency), before any lead fact."""
     subj = subject or f.subject
     s = f"{_cap(subj)} were {cf.fmt_money(f.value, f.currency)}"
     if when:
         s += f" in {_when(f.period, f.months)}"
     s = _figure_and_rate(s, f, previous=previous)
+    if aside:
+        s += f" ({aside})"
     fact = f.lead_fact() if lead else None
     if fact and fact["kind"] == "running_total":
         # A running total describes the year, not the month, so it is a
@@ -891,13 +910,28 @@ def gacc_drivers(facts: dict[str, Fact], flow: str = "export") -> dict | None:
         "left_out": left_out,
     }
     wpct, wbasis = world.rate()
+    total_row = {"value": world.value, "prior_value": total["prior_value"],
+                 "abs": total_abs, "pct": total.get("pct"),
+                 "shown_pct": wpct, "rate_basis": wbasis,
+                 "share": 1.0 if total_abs else None,
+                 "finding_id": world.fid}
+    # Display strings are made here, not in the renderer, which also runs
+    # against a report.json round trip with no formatters in scope.
+    for r in rows + [rest, total_row]:
+        shown = r.get("shown_pct", r.get("pct"))
+        r["value_display"] = cf.fmt_money(r["value"], ccy)
+        r["prior_display"] = cf.fmt_money(r["prior_value"], ccy)
+        r["abs_display"] = (("+" if r["abs"] >= 0 else "−")
+                            + cf.fmt_money(abs(r["abs"]), ccy))
+        r["share_display"] = (f"{r['share'] * 100:+.1f}%"
+                              if r.get("share") is not None else None)
+        r["pct_display"] = signed_pct(shown) if shown is not None else None
     return {
         "ok": True, "flow": flow, "currency": ccy,
+        "currency_words": _CCY_WORDS.get(ccy, ccy),
         "period": world.period.isoformat(), "months": world.months,
-        "total": {"value": world.value, "prior_value": total["prior_value"],
-                  "abs": total_abs, "pct": total.get("pct"),
-                  "shown_pct": wpct, "rate_basis": wbasis,
-                  "finding_id": world.fid},
+        "period_label": _when(world.period, world.months),
+        "total": total_row,
         "rows": rows, "rest": rest,
         "note": ("Partners that do not overlap: the EU and ASEAN are counted "
                  "as blocs, not through their members. The rest of the world "
@@ -907,6 +941,10 @@ def gacc_drivers(facts: dict[str, Fact], flow: str = "export") -> dict | None:
 
 
 def drivers_sentence(drivers: dict | None, world: Fact | None) -> str:
+    """The split in a sentence: the three partners that account for most of
+    the change, the largest move against it, the unnamed remainder where it
+    is the largest part, and any entrepot on its own, so that routing never
+    leads the list."""
     if not drivers or not drivers.get("ok") or world is None:
         return ""
     ccy = drivers["currency"]
@@ -918,24 +956,40 @@ def drivers_sentence(drivers: dict | None, world: Fact | None) -> str:
     rose = total > 0
     same = [r for r in drivers["rows"] if (r["abs"] > 0) == rose and r["abs"] != 0]
     against = [r for r in drivers["rows"] if (r["abs"] > 0) != rose and r["abs"] != 0]
-    named = same[:DRIVERS_IN_SENTENCE]
+    named = [r for r in same if not r["entrepot"]][:DRIVERS_IN_SENTENCE]
     if not named:
         return ""
+
+    def share(r: dict) -> str:
+        return f" ({abs(r['share']) * 100:.0f}%)" if r.get("share") is not None else ""
+
     bits = []
     for i, r in enumerate(named):
-        share = f" ({abs(r['share']) * 100:.0f}%)" if r.get("share") is not None else ""
         verb = "accounts for " if i == 0 else "for "
-        bits.append(f"{r['name']} {verb}{cf.fmt_money(r['abs'], ccy)}{share}")
+        bits.append(f"{r['name']} {verb}{cf.fmt_money(r['abs'], ccy)}{share(r)}")
     if len(bits) == 1:
         listed = bits[0]
     else:
         listed = ", ".join(bits[:-1]) + " and " + bits[-1]
     s = (f"Of the {cf.fmt_money(total, ccy)} {'rise' if rose else 'fall'} in "
          f"China's {noun} on a year earlier, {listed}")
+    # Counter-evidence, always stated: the largest move the other way when
+    # it is material, else how few partners moved the other way.
+    n_all = len([r for r in drivers["rows"] if r["abs"] != 0])
+    other = "fell" if rose else "rose"
     if against:
         worst = max(against, key=lambda r: abs(r["abs"]))
-        s += (f"; {noun} {prep} {worst['name']} "
-              f"{'fell' if rose else 'rose'} by {cf.fmt_money(abs(worst['abs']), ccy)}")
+        worst_money = cf.fmt_money(abs(worst["abs"]), ccy)
+        if abs(worst["abs"]) >= DRIVERS_AGAINST_MIN_SHARE * abs(total):
+            s += f"; {noun} {prep} {worst['name']} {other} by {worst_money}"
+        elif len(against) == 1:
+            s += (f"; {noun} {other} {prep} only one of the {n_all} partners in "
+                  f"the split, {worst['name']}, by {worst_money}")
+        else:
+            s += (f"; {noun} {other} {prep} {len(against)} of the {n_all} partners "
+                  f"in the split, none by more than {worst_money}")
+    elif n_all > len(named):
+        s += f"; {noun} {'rose' if rose else 'fell'} {prep} all {n_all} partners in the split"
     s += "."
     rest = drivers.get("rest") or {}
     if (rest.get("share") is not None and named[0].get("share") is not None
@@ -945,9 +999,14 @@ def drivers_sentence(drivers: dict | None, world: Fact | None) -> str:
         s += (f" The largest part, {cf.fmt_money(abs(rest['abs']), ccy)} "
               f"({abs(rest['share']) * 100:.0f}%), is in the rest of the world, "
               "which GACC's table does not break out.")
-    if any(r["entrepot"] for r in named):
-        s += (" Hong Kong is an entrepôt: most goods sent there move on, so "
-              "its line reads as routing.")
+    # An entrepot that would have made the list on size is reported apart:
+    # most goods sent there move on, so its line is routing, not demand.
+    floor = abs(named[-1]["abs"])
+    for r in same:
+        if r["entrepot"] and abs(r["abs"]) >= floor:
+            s += (f" {_cap(r['name'])}, an entrepôt, accounts for a further "
+                  f"{cf.fmt_money(r['abs'], ccy)}{share(r)}; most goods sent "
+                  "there move on, so read that line as routing.")
     return s
 
 
@@ -996,14 +1055,17 @@ def gacc_brief(facts: dict[str, Fact], *, period: date,
     # 3. Europe
     sentences, used = [], []
     if ex is not None:
-        s = flow_sentence(ex, when=False, core=True)
         eur = eur_rates.get(ex.key)
         if eur is None:
             eur = ((ex.detail.get("eur") or {}).get("via_cny") or {}).get("yoy_pct")
-        if eur is not None:
-            s = s[:-1] + (f". In euros, by our conversion, that is "
-                          f"{_updown(eur)}.")
-        sentences.append(s)
+        # The euro rate sits beside the dollar rate it restates, never after
+        # a later sentence (the running total), where "that" would be read
+        # as the total. A line with no monthly rate of its own already
+        # carries a bracket, so the euro rate is left to the cards there.
+        aside = ""
+        if eur is not None and ex.rate()[0] is not None:
+            aside = f"{_updown(eur)} in euros, by our conversion"
+        sentences.append(flow_sentence(ex, when=False, core=True, aside=aside))
         used.append(ex)
     if eb is not None:
         sentences.append(balance_sentence(eb, when=False, previous=False, core=True))
@@ -1363,7 +1425,7 @@ def gacc_preview(facts: dict[str, Fact]) -> dict | None:
         expected=[expected_release("gacc", date.fromisoformat(nxt["period"]))])
 
 
-def gacc_cited_ids(*blocks: Any) -> set[int]:
+def cited_ids(*blocks: Any) -> set[int]:
     """Every finding id cited by the blocks a page was given, so their
     provenance drawers are baked into the snapshot."""
     ids: set[int] = set()
@@ -2118,6 +2180,7 @@ def dry_run_report(months: int = 12, period: date | None = None) -> str:
         out += [f"  {label!r}: {n} observations" for label, n in orphans.items()]
     else:
         out.append("Every GACC partner label held is attached to a line.")
+    out += cf.gaps_report(inventory or {})
     for ccy, held in ((inventory or {}).get("gacc_headline_months") or {}).items():
         out.append(f"GACC headline table ({ccy}): "
                    + (f"{len(held)} months, {held[0][:7]} to {held[-1][:7]}" if held
