@@ -143,6 +143,36 @@ def _gloss_anchor(term: str) -> str:
     return f"gloss-{slug}"
 
 
+def _github_slug(heading: str) -> str:
+    """The anchor GitHub gives a Markdown heading: lower-cased, everything but
+    letters, digits, underscores, hyphens and spaces dropped, and each space
+    turned into a hyphen. docs/glossary.md links its own terms this way
+    (`[Footing](#footing)`), because the file is also read on GitHub."""
+    return re.sub(r"[^\w\- ]", "", heading.strip().lower()).replace(" ", "-")
+
+
+_GLOSS_IN_PAGE_LINK_RE = re.compile(r'<a href="#([^"]+)">(.*?)</a>', re.S)
+
+
+def _gloss_relink(body_html: str, ids: dict[str, str]) -> str:
+    """Re-point a definition's links to other terms at this page's ids.
+
+    The source file's own cross-links are GitHub heading anchors
+    (`#release-calendar`); on this page the term's id is `gloss-…`. Left as
+    written, such a link matched no element, and the click fell through to
+    the tab router, which showed the Briefing tab (seen in a browser,
+    2026-12-17). A link to a term that is not on this page (a web-hidden
+    one) keeps its text and loses its link. Links already written against
+    this page's ids (`#gloss-…`, `#tab-…`) are left alone."""
+    def sub(m: "re.Match[str]") -> str:
+        target = html.unescape(m.group(1))
+        if target.startswith(("gloss-", "tab-")):
+            return m.group(0)
+        dest = ids.get(target)
+        return f'<a href="#{dest}">{m.group(2)}</a>' if dest else m.group(2)
+    return _GLOSS_IN_PAGE_LINK_RE.sub(sub, body_html)
+
+
 def _sparkline_svg(chart_data, w: int = 150, h: int = 36) -> str:
     """Inline-SVG sparkline from any ChartData series. No axes — a
     glanceable vital sign. Last point marked."""
@@ -1406,16 +1436,19 @@ def _glossary_html(section) -> str:
             'autocomplete="off">'
             '<span id="glossary-count" class="filter-count"></span></div>'
         )
+    ids = {_github_slug(t.get("term", "")): _gloss_anchor(t.get("term", ""))
+           for g in groups for t in g["terms"]}
     for g in groups:
         out.append(f'<section class="gloss-group"><h3 class="ref-h2">'
                    f'{html.escape(g["title"])}</h3>')
         for t in g["terms"]:
             term = t.get("term", "")
+            body = _gloss_relink(_md_blocks_to_html(t.get("body", "")), ids)
             out.append(
                 f'<div class="gloss-item" id="{_gloss_anchor(term)}" '
                 f'data-name="{html.escape(term.lower())}">'
                 f'<div class="gterm">{html.escape(term)}</div>'
-                f'<div class="gdef">{_md_blocks_to_html(t.get("body", ""))}</div>'
+                f'<div class="gdef">{body}</div>'
                 "</div>"
             )
         out.append("</section>")
