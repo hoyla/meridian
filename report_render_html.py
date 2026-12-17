@@ -2388,6 +2388,20 @@ def _gacc_ranked_html(gp, payloads: dict | None) -> str:
                 + "".join(cells)
                 + f'<td><ul class="fixed-notes">{notes}</ul>'
                 + _prov_tokens(fids, payloads) + "</td></tr>")
+        # GACC prints a monthly rate for its world totals. Where that rate
+        # is not held, "computed" on the World row has a different reason
+        # from every other row's, and the note says so.
+        not_held = " and ".join(
+            words for flow, words in (("export", "exports"), ("import", "imports"))
+            if any(((r.get("cells") or {}).get(flow) or {}).get("rate_not_held")
+                   for r in fixed))
+        exception = (
+            f' The reason is different for the World row’s {not_held} this '
+            'month: GACC prints growth rates for its world totals, in its '
+            'headline totals table, and Meridian does not hold the printed '
+            f'rate for {not_held} for this month. What is shown there is '
+            'computed, and GACC’s printed rate may differ.'
+        ) if not_held else ""
         out.append(
             '<h3 class="pp-group">Fixed places</h3>'
             '<div class="gtable-wrap"><table class="gtable"><thead><tr>'
@@ -2398,7 +2412,7 @@ def _gacc_ranked_html(gp, payloads: dict | None) -> str:
             'published, with the change on a year earlier. “GACC’s rate” is a '
             'growth rate GACC printed; “computed” is worked out from its table '
             'as first published, because GACC prints no monthly rate for that '
-            'line.</p>')
+            f'line.{exception}</p>')
 
     un = rk.get("unusual") or {}
     if un:

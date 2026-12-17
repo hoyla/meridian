@@ -217,9 +217,14 @@ def test_every_line_says_whose_figures_and_which_rates(month):
     assert rb._basis_note([wx], family="gacc") == (
         "China's customs figures in dollars, as GACC published them. Growth "
         "rates are GACC's own printed rates.")
-    assert rb._basis_note([wx, wm], family="gacc").endswith(
-        "Growth rates are GACC's printed rates where it prints them, otherwise "
-        "computed from its tables as first published.")
+    # This month holds GACC's printed rate for exports and not for imports.
+    assert rb._basis_note([wx, wm], family="gacc") == (
+        "China's customs figures in dollars, as GACC published them. The "
+        "growth rate for exports is GACC's printed rate. Meridian does not "
+        "hold GACC's printed rate for imports for this month, so that is "
+        "computed from its dollar figures as first published; GACC's printed "
+        "rate may differ.")
+    # A partner line: GACC's by-country table prints no monthly rate.
     assert rb._basis_note([ex], family="gacc").endswith(
         "GACC prints no monthly growth rate for these lines, so the rates are "
         "computed from its dollar table as first published.")
@@ -228,6 +233,79 @@ def test_every_line_says_whose_figures_and_which_rates(month):
     assert rb.rate_basis_words(wx, "printed") == "GACC's printed rate"
     assert rb.rate_basis_words(ex, "computed") == (
         "computed from GACC's dollar table as first published")
+
+
+def _world_holding(exports_printed: dict, imports_printed: dict):
+    """The world lines with GACC's printed rates held for the months given."""
+    exp = series(steady(200e9, 1e9, **{"2026-11": 429.73e9}), printed=exports_printed)
+    imp = series(steady(150e9, 0.5e9, **{"2026-11": 312.19e9}), printed=imports_printed)
+    return gacc_partner("agg:world", None, exp, imp, fixed="world",
+                        aggregate_kind="world")
+
+
+def test_a_world_rate_that_is_not_held_is_not_called_a_rate_gacc_does_not_print():
+    """GACC prints a monthly rate for its world totals, in its headline table.
+    Before the stored headline pages are replayed, on a morning when the
+    by-country table is read first, and whenever the headline parser refuses
+    a page, that rate is not held and the line shows a computed one. The
+    note under it has to say the printed rate is missing. It said "GACC
+    prints no monthly growth rate for these lines", which is false."""
+    f = facts(_world_holding({}, {}) + _eu())
+    wx, wm = f["gacc:agg:world:export"], f["gacc:agg:world:import"]
+    assert wx.rate()[1] == wm.rate()[1] == "computed"
+    assert rb.headline_rate_not_held(wx) and rb.headline_rate_not_held(wm)
+    note = rb._basis_note([wx, wm], family="gacc")
+    assert note == (
+        "China's customs figures in dollars, as GACC published them. GACC "
+        "prints growth rates for these lines in its headline totals table, "
+        "and Meridian does not hold them for this month. The rates here are "
+        "computed from its dollar figures as first published; GACC's printed "
+        "rates may differ.")
+    # The line a reporter reads carries that note.
+    total = rb.gacc_brief(f, period=ANCHOR)["lines"][0]
+    assert total["key"] == "total" and total["basis"] == note
+    # A partner line is the other case, and keeps its own wording.
+    ex = f["gacc:agg:eu_bloc:export"]
+    assert rb.headline_rate_not_held(ex) is False
+    assert "GACC prints no monthly growth rate" in rb._basis_note([ex], family="gacc")
+
+
+def test_world_rates_that_are_held_are_gaccs_printed_rates():
+    f = facts(_world_holding({NOV: 0.302}, {NOV: 0.418}))
+    wx, wm = f["gacc:agg:world:export"], f["gacc:agg:world:import"]
+    assert not rb.headline_rate_not_held(wx) and not rb.headline_rate_not_held(wm)
+    assert rb._basis_note([wx, wm], family="gacc") == (
+        "China's customs figures in dollars, as GACC published them. Growth "
+        "rates are GACC's own printed rates.")
+    assert rb.headline_rate_not_held(None) is False
+
+
+def test_the_balance_line_says_its_change_is_computed(month):
+    """GACC's headline table prints "-" in the balance row's rate cells, so
+    the change on a year earlier is ours. The line above it may carry GACC's
+    printed rates, and an unlabelled rate beside those would be read as one."""
+    wb = month["gacc:agg:world:balance"]
+    assert wb.rate()[0] is not None
+    assert rb._basis_note([wb], family="gacc") == (
+        "China's customs figures in dollars, as GACC published them. GACC "
+        "prints no growth rate for the balance, so the change on a year "
+        "earlier is computed from its dollar figures as first published.")
+    brief = rb.gacc_brief(month, period=ANCHOR)
+    balance = {ln["key"]: ln for ln in brief["lines"]}["balance"]
+    assert "up " in balance["text"] and "on a year earlier" in balance["text"]
+    assert balance["basis"].endswith(
+        "is computed from its dollar figures as first published.")
+
+
+def test_the_fixed_places_mark_a_world_rate_that_is_not_held(month):
+    held = {r["label"]: r for r in rb.gacc_fixed(month)}
+    # The fixture holds the printed rate for exports only.
+    assert held["World"]["cells"]["export"]["rate_not_held"] is False
+    assert held["World"]["cells"]["import"]["rate_not_held"] is True
+    assert held["World"]["cells"]["balance"]["rate_not_held"] is False
+    # A partner's rate is computed because GACC prints none: not "not held".
+    assert held["EU"]["cells"]["export"]["rate_basis"] == "computed"
+    assert held["EU"]["cells"]["export"]["rate_not_held"] is False
 
 
 # ---------------------------------------------------------------------------

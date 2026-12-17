@@ -395,6 +395,27 @@ def rate_basis_words(f: Fact, basis: str | None) -> str:
     return "computed from the figures as Meridian first stored them"
 
 
+# The lines GACC prints a MONTHLY growth rate for: the world totals, in its
+# headline table (section 1). Its by-country table prints cumulative rates
+# only, and its headline table prints "-" in the balance row's rate cells
+# (seen on the pages for June 2019, January-February 2020 and November 2026).
+GACC_PRINTS_MONTHLY_RATE = frozenset({
+    "gacc:agg:world:export", "gacc:agg:world:import"})
+
+
+def headline_rate_not_held(f: Fact | None) -> bool:
+    """True for a world-total line whose rate is computed because GACC's
+    printed rate is not held for the month in the line's currency.
+
+    GACC prints a monthly rate for these lines, so a page must say that the
+    rate is missing here and never that GACC prints none. That happens
+    before the stored headline pages are replayed, on a release morning
+    when the by-country table is read before the headline table, and
+    whenever the headline parser refuses a page."""
+    return (f is not None and f.key in GACC_PRINTS_MONTHLY_RATE
+            and f.rate()[1] == "computed")
+
+
 def _rate_clause(f: Fact, *, previous: bool = True) -> str:
     pct, basis = f.rate()
     if pct is None:
@@ -609,6 +630,17 @@ def rolling_sentence(f: Fact, *, subject: str | None = None) -> str:
     return s + "."
 
 
+def _flows_words(facts: list[Fact]) -> str:
+    """'exports', 'imports' or 'exports and imports', for the flows of the
+    lines given."""
+    words = []
+    for f in facts:
+        w = {"export": "exports", "import": "imports"}.get(f.flow, f.flow)
+        if w not in words:
+            words.append(w)
+    return " and ".join(words)
+
+
 def _basis_note(facts: list[Fact], *, family: str) -> str:
     """One label for a line's figures: currency, whose data, and what the
     growth rates are."""
@@ -626,15 +658,38 @@ def _basis_note(facts: list[Fact], *, family: str) -> str:
                     "(its dollar tables for this month are not in yet).")
         else:
             head = "China's customs figures, each in the currency named."
-        if bases == {"printed"}:
+        adj = _CCY_ADJ.get(ccy or "USD", "dollar")
+        rated = [f for f in facts if f.flow != "balance" and f.rate()[1]]
+        printed = [f for f in rated if f.rate()[1] == "printed"]
+        # A rate GACC prints (the world totals) that is not held. Never
+        # "GACC prints none" for these: what is true is that it is missing.
+        not_held = [f for f in rated if headline_rate_not_held(f)]
+        if rated and len(printed) == len(rated):
             tail = " Growth rates are GACC's own printed rates."
-        elif bases == {"computed"}:
-            adj = _CCY_ADJ.get(ccy or "USD", "dollar")
+        elif not_held and len(not_held) == len(rated):
+            tail = (" GACC prints growth rates for these lines in its headline "
+                    "totals table, and Meridian does not hold them for this "
+                    f"month. The rates here are computed from its {adj} figures "
+                    "as first published; GACC's printed rates may differ.")
+        elif not_held and len(not_held) + len(printed) == len(rated):
+            one = len(printed) == 1
+            tail = (f" The growth rate{'' if one else 's'} for "
+                    f"{_flows_words(printed)} {'is' if one else 'are'} GACC's "
+                    f"printed rate{'' if one else 's'}. Meridian does not hold "
+                    f"GACC's printed rate for {_flows_words(not_held)} for this "
+                    f"month, so that is computed from its {adj} figures as "
+                    "first published; GACC's printed rate may differ.")
+        elif rated and not printed and not not_held:
             tail = (" GACC prints no monthly growth rate for these lines, so the "
                     f"rates are computed from its {adj} table as first published.")
-        elif bases:
-            tail = (" Growth rates are GACC's printed rates where it prints "
-                    "them, otherwise computed from its tables as first published.")
+        elif rated:
+            tail = (" Growth rates are GACC's printed rates where Meridian "
+                    "holds them, otherwise computed from its tables as first "
+                    "published.")
+        elif any(f.flow == "balance" and f.rate()[0] is not None for f in facts):
+            tail = (" GACC prints no growth rate for the balance, so the change "
+                    f"on a year earlier is computed from its {adj} figures as "
+                    "first published.")
         else:
             tail = ""
         return head + tail
@@ -1348,6 +1403,9 @@ def gacc_fixed(facts: dict[str, Fact]) -> list[dict]:
                 "rate": signed_pct(pct) if pct is not None else None,
                 "rate_value": pct,
                 "rate_basis": basis,
+                # GACC prints this rate and it is not held: the table's note
+                # must not say that GACC prints none.
+                "rate_not_held": headline_rate_not_held(f),
                 "currency": f.currency,
                 "finding_id": f.fid,
             }
@@ -2220,10 +2278,13 @@ def method_guides() -> list[dict]:
                 "record is claimed in euros, because a record in euros can "
                 "come from the exchange rate alone. UK facts are in sterling.\n"
                 "- **Printed and computed rates are kept apart.** Where GACC "
-                "prints a growth rate (its headline table), that rate is "
-                "shown and labelled. Elsewhere the rate is computed, and "
-                "labelled with the figures it is computed from. A comparison "
-                "of rates uses one basis throughout.\n"
+                "prints a growth rate (the world totals, in its headline "
+                "table) and Meridian holds it, that rate is shown and "
+                "labelled. Elsewhere the rate is computed, and labelled with "
+                "the figures it is computed from. Where a rate GACC prints "
+                "is not held for the month, the line says so and does not "
+                "say that GACC prints none. A comparison of rates uses one "
+                "basis throughout.\n"
                 "- **Each line says what footing its months are on.** GACC "
                 "months are first releases: each is read from that month's "
                 "own release, and GACC's later revisions are not applied. "

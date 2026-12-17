@@ -326,6 +326,30 @@ def test_a_fixed_place_always_has_a_row_and_says_when_nothing_was_rare():
     assert '<td class="num">$117.5bn surplus</td>' in out
 
 
+def test_the_fixed_places_note_says_when_a_world_rate_is_missing_not_unprinted():
+    """"Computed" has two different reasons. For a partner, GACC prints no
+    monthly rate. For the world totals it prints one, and a computed rate
+    there means the headline table is not held for the month."""
+    usual = rr._gacc_ranked_html(_page(ranked={"fixed": [_fixed_row()]}), {})
+    assert "because GACC prints no monthly rate for that line.</p>" in usual
+    assert "The reason is different" not in usual
+
+    row = _fixed_row()
+    row["cells"]["import"]["rate_not_held"] = True
+    out = rr._gacc_ranked_html(_page(ranked={"fixed": [row]}), {})
+    assert ("because GACC prints no monthly rate for that line. The reason is "
+            "different for the World row’s imports this month: GACC prints "
+            "growth rates for its world totals, in its headline totals table, "
+            "and Meridian does not hold the printed rate for imports for this "
+            "month. What is shown there is computed, and GACC’s printed rate "
+            "may differ.</p>") in out
+
+    row["cells"]["export"]["rate_not_held"] = True
+    both = rr._gacc_ranked_html(_page(ranked={"fixed": [row]}), {})
+    assert "for the World row’s exports and imports this month" in both
+    assert "the printed rate for exports and imports for this month" in both
+
+
 def test_a_fixed_place_with_a_flow_not_held_shows_a_dash_not_a_gap():
     row = _fixed_row(label="The UK")
     row["cells"] = {"export": row["cells"]["export"]}

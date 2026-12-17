@@ -3004,8 +3004,9 @@ _GACC_ABOUT_CURRENCY_PUBLISHED_MD = (
     "Bank’s monthly average rates, and every one is labelled as such; the "
     "“China and the world” and “By country” sections remain in euros on "
     "that conversion. A growth rate is labelled as GACC’s printed rate "
-    "where GACC prints one (the headline totals) and as computed from its "
-    "table otherwise (GACC prints no monthly rate by partner). The "
+    "where GACC prints one and it is held (the world totals, in its "
+    "headline table) and as computed from its tables otherwise (GACC prints "
+    "no monthly rate by partner, and none for the balance). The "
     "commodity section’s rates are computed in yuan on GACC’s own basis, "
     "cross-checked against the page’s printed percentages."
 )
