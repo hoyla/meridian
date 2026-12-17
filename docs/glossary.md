@@ -152,7 +152,11 @@ rate** is one worked out from the figures held. The two differ by
 rounding, and by more when the source has revised an earlier month
 that is held as first published. Cards and lines say which one they
 show, and a comparison of rates across months ("the fastest since")
-uses one basis for every month in it. Eurostat's release table is not
+uses one basis for every month in it. GACC prints no monthly rate by
+partner and none for the balance, so those are always computed. For
+the world totals it prints one, and where that is not held for the
+month the line says the printed rate is missing; it does not say
+that GACC prints none. Eurostat's release table is not
 parsed: EU-27 rates are computed on
 [Eurostat's current series](#current-series-eurostat), which
 reproduced the rates printed in its release of 16 December 2026.

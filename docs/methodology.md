@@ -69,8 +69,13 @@ know what each source IS and what it's NOT.
   page and kept as first released. GACC revises earlier months
   afterwards, and the rates it prints compare with its revised
   year-earlier figure, so a rate computed from two first releases can
-  differ from the printed one. Where GACC prints a rate, the pages
-  show the printed rate and label it.
+  differ from the printed one. Where GACC prints a rate and it is
+  held, the pages show the printed rate and label it. GACC prints a
+  monthly rate for the world totals only; where that rate is not held
+  for the month (before the stored headline pages are replayed, or on
+  a morning when the by-country table is read first), the line shows a
+  computed rate and says that GACC's printed rate is missing and may
+  differ. It does not say that GACC prints none.
 
 ### Eurostat — Statistical Office of the European Union
 

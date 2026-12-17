@@ -101,6 +101,18 @@ and five 2019 partner spellings. One inventory query ran for 25 minutes and
 was cancelled by hand; every inventory statement now has a 60-second
 timeout. Writing the tests afterwards found seven more faults.
 
+**The check before deployment.** On 2026-12-17 the branch was run against a
+database built from `main`'s schema, with none of the three migrations
+applied: the scheduled command twice in each of two states, without error,
+each second run a no-op.
+It showed two things the tests had not. Run before the first migration, the
+replay would have logged about ninety failed attempts, one for each stored
+dollar headline page; it holds those pages back and names the migration, and
+the run report names each missing migration on every run. And until the
+replay has run, the page computed the world rates and said under them that
+GACC prints no monthly rate for those lines. GACC does print one; the notes
+say that it is not held and that it may differ.
+
 **Not done.** Deployment is by hand: three migrations, the replay and the
 first read of the current series, in the order given in the dev note. A
 decision on whether to keep the per-run read was asked on 2026-12-16 and not
@@ -108,8 +120,8 @@ answered when this was written. Twelve follow-ons are in
 [`roadmap.md`](roadmap.md), first among them re-reading Eurostat months for
 the cards and product groups, and measuring HMRC's drift.
 
-**Where:** commits `6b72850` to `c0db663` and the documentation commit that
-added this entry. Ten new test files.
+**Where:** commits `6b72850` onwards on the branch
+`claude/project-thread-tgb1dx`. Ten new test files.
 
 ---
 

@@ -103,9 +103,17 @@ flows.
 Million" of sections 4 to 6. The two scales differ by a factor of 100, so the
 currency-unit rule is section-aware in `db.py`, `schema.sql` and
 `migrations/2026-12-16-gacc-section1-unit-pair.sql`. The migration changes
-one CHECK constraint and touches no rows. Until it is applied a section-1
-dollar page fails at insert and is recorded `failed`; nothing is stored
-wrongly, and yuan pages are unaffected.
+one CHECK constraint and touches no rows.
+
+**Before that migration is applied** nothing is stored wrongly, and three
+places say what is missing. A dollar headline page met on a live walk is
+refused at insert: the run is recorded `failed` with a message that names
+the migration (`db.GaccSection1UnitNotMigrated`), and the page is retried at
+each walk. Yuan headline pages are stored. The replay holds dollar headline
+pages back (below). And `--periodic-run` prints a `WARNING:` line naming the
+migration on every run until it is applied
+(`scrape._gacc_headline_unit_warning`; `db.gacc_section1_usd_unit_accepted`
+reads the constraint's definition from the catalogue, so the check is a read).
 
 **Section 4.** GACC's printed cumulative year-on-year rates by partner are
 kept in `source_row` from this change on. Stored rows are never rewritten, so
@@ -121,6 +129,17 @@ prints an inventory by section and currency: months held, gaps inside the
 span, pages that need a look. `--dry-run` prints the same and writes nothing.
 A page that parses but fails the floor is counted and not persisted, and its
 terminal state is left alone.
+
+On a database whose unit constraint does not yet accept section 1's dollar
+unit, the replay holds the dollar headline pages back. They are counted under
+`needs_migration` and the inventory carries one `NOT STORED` line with their
+span of months and the migration to apply. No run is started for them and
+their terminal state is left alone, so the same command stores them once the
+migration is in. A dry run reports the same, so it is seen before anything
+is written. Without the hold each page would have failed at insert with a
+stack trace and a `failed` run: about ninety of them, a page for each release
+from January 2019 to November 2026. Found on 2026-12-17 by running the branch
+against a database built from `main`'s schema (section 9), not from a failure.
 
 **Publication dates.** Pages published up to early 2020 print the date as
 MM/DD/YYYY. The parser tried YYYY/MM/DD and then DD/MM/YYYY, so those pages
@@ -559,6 +578,24 @@ and other swings ranked by the money they represent. The machine-drafted
 leads are kept, folded, below the computed blocks. The older sections still
 on the euro basis say so under their headings.
 
+**A rate GACC prints that is not held.** GACC prints a monthly growth rate
+for its world totals and for nothing else: its by-country table prints
+cumulative rates only, and its headline table prints "-" in the balance row's
+rate cells (the pages for June 2019, January-February 2020 and November
+2026). The published order starts as soon as the world export line has
+findings, which is before the replay has stored any headline page, and on a
+release morning the by-country table can be read before the headline table.
+In both states the world rates are computed from the by-country table's
+Total row. The note under the Total line, the note under the fixed-places
+table and the About copy then said that a computed rate meant GACC printed
+none, which is false for the world totals. Seen on 2026-12-17 on a page
+rendered from a database in that state. `release_brief.headline_rate_not_held`
+marks the case, and from 2026-12-17 the notes say that GACC prints the rate,
+that Meridian does not hold it for the month, and that the printed rate may
+differ. Where one flow's printed rate is held and the other's is not, the
+note names each. The balance line's change on a year earlier had no label;
+it is labelled as computed, because GACC prints none.
+
 **Left out of the ranked lists:** Hong Kong and Macao (entrepôt rows; they
 keep their rows in By country, and an entrepôt swing is not fed to the
 machine-drafted leads), and the RCEP and Belt and Road blocs, which contain
@@ -622,20 +659,50 @@ python scrape.py --brief-dry-run [--brief-period YYYY-MM] [--brief-months N]
 6. Optional, to see the GACC page in its published order before the next
    release: `python scrape.py --gacc-update-run --force`.
 
-Nothing breaks if the code is merged before the migrations are applied: a
-headline page in dollars is recorded `failed` and retried, the caveat codes
-go unexplained on the Method tab, and the EU-27 lines give the month's
-figures without comparisons, with a warning in the run report naming the
-migration. The scheduled analysers need no backfill: each line's facts are
-computed from the stored observations, for its two most recent months.
+**Merging before the migrations are applied is safe, and was run that
+way.** On 2026-12-17 the branch was run against a database built from
+`main`'s `schema.sql`, with none of the three migrations applied, seeded
+with synthetic GACC, Eurostat and HMRC months from January 2019. The
+scheduled command, `python scrape.py --periodic-run --skip-llm`, was run
+twice with no headline rows held (production as it stood), and twice more
+with yuan headline rows stored and the dollar ones refused (the state after
+a GACC release met before the first migration). Every run exited 0 with
+nothing logged above a warning. Each second run was a no-op: no new
+briefing, no GACC action, and the 66 comparative-facts findings held before
+it all still live afterwards, none superseded. The snapshot each first run
+built was opened in a browser: every tab rendered with no script error. In
+that state:
+
+- a headline page in dollars is refused, recorded `failed` with the
+  migration named, and retried at each walk; yuan headline pages are stored;
+- the replay holds the dollar headline pages back and names the migration;
+- the run report names each missing migration on every run: one `WARNING:`
+  line for the unit constraint, one for the current-series tables;
+- the new caveat codes are on the findings and go unexplained on the Method
+  tab, because the `caveats` table has no rows for them yet;
+- the EU-27 lines give the month's figures without comparisons;
+- the GACC page is built in the published order from the by-country table,
+  with the world rates computed and labelled as described in section 8.
+
+The scheduled analysers need no backfill: each line's facts are computed
+from the stored observations, for its two most recent months.
 
 ## 10. Tests
 
-New files: `test_gacc_section1_parser.py` (48), `test_comparative_facts_engine.py`
+New files: `test_gacc_section1_parser.py` (54), `test_comparative_facts_engine.py`
 (75), `test_comparative_facts_analyser.py` (29), `test_comparative_facts_drawer.py`
-(27), `test_release_brief.py` (89), `test_published_render.py` (84),
+(27), `test_release_brief.py` (93), `test_published_render.py` (85),
 `test_published_pages.py` (21), `test_eurostat_current.py` (54),
-`test_europe_refresh.py` (29), `test_coverage_ledger.py` (40).
+`test_europe_refresh.py` (30), `test_coverage_ledger.py` (40).
+
+Six of the parser file's tests cover the state before the unit migration.
+Four run against the constraint as it stands on `main`, swapped in for the
+test and restored afterwards from the definition read out of the catalogue:
+the run report names the migration while it is missing, the replay holds
+dollar pages, a live dollar page's failure names the migration, and a yuan
+page is stored. Two check the other side: the schema's own constraint accepts
+the headline unit, and the migration file leaves the same rule as
+`schema.sql`.
 
 The parser fixtures are the article block of each real page as read on
 2026-12-16. Each file says so and says that it is not a byte copy of GACC's

@@ -198,7 +198,12 @@ second page for a release is applied last. It prints an inventory by
 section and currency (months held, gaps, pages that need a look);
 `--dry-run` prints the same and writes nothing. It was built for the
 commodity tables and reused on 2026-12-16 for GACC's headline totals
-table (section 1).
+table (section 1). On a database where
+`migrations/2026-12-16-gacc-section1-unit-pair.sql` has not been
+applied it holds the dollar headline pages back, names the migration
+in the inventory and writes nothing for them, so the same command
+stores them afterwards. `--periodic-run` prints a `WARNING:` line
+naming that migration on every run until it is applied.
 
 ### Analyse
 

@@ -21,10 +21,13 @@ Summary: [`history.md`](history.md) § 2026-12-16/17. Keeping the ledger:
 Three migrations, the replay of stored headline pages and the first read of
 Eurostat's current series, in the order given in the dev note's "Commands"
 section. Until they are run a GACC headline page in dollars is recorded
-`failed` and retried, the six new caveat codes go unexplained on the Method
-tab, and the Full briefing's EU-27 lines give the month's figures without
-comparisons. `migrations/2026-12-16-gacc-section1-unit-pair.sql` should be
-applied before GACC's full-year release, expected about 13 January 2027.
+`failed` and retried, the replay holds the dollar headline pages back, the
+six new caveat codes go unexplained on the Method tab, and the Full
+briefing's EU-27 lines give the month's figures without comparisons. The run
+report names each missing migration on every run. The code was run in that
+state on 2026-12-17 (the dev note's "Commands" section).
+`migrations/2026-12-16-gacc-section1-unit-pair.sql` should be applied before
+GACC's full-year release, expected about 13 January 2027.
 
 **A decision asked on 2026-12-16 and not answered when this was written:**
 whether each run should read Eurostat's current totals and keep every
