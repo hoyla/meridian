@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import psycopg2
+import psycopg2.errors
 import psycopg2.extras
 
 from api_client import FetchResult
@@ -497,6 +498,30 @@ _GACC_SECTION1_CURRENCY_UNIT_PAIRS = {
 }
 
 
+GACC_SECTION1_UNIT_MIGRATION = "migrations/2026-12-16-gacc-section1-unit-pair.sql"
+
+
+class GaccSection1UnitNotMigrated(RuntimeError):
+    """This database's unit constraint predates GACC's headline table: it
+    refuses section 1's dollar unit until GACC_SECTION1_UNIT_MIGRATION is
+    applied. Nothing is stored, and the page is retried."""
+
+
+def gacc_section1_usd_unit_accepted() -> bool:
+    """Whether this database's `releases_gacc_unit_consistent` CHECK accepts
+    section 1's dollar unit, which is to say whether
+    GACC_SECTION1_UNIT_MIGRATION has been applied. A read, so it is safe on
+    a read-only connection. A database with no such constraint accepts every
+    pair."""
+    with transaction() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conname = 'releases_gacc_unit_consistent'"
+        )
+        row = cur.fetchone()
+    return row is None or _GACC_SECTION1_CURRENCY_UNIT_PAIRS["USD"] in row[0]
+
+
 def _assert_currency_unit_consistent(meta: "ReleaseMetadata") -> None:
     """Refuse to persist a GACC release whose (currency, unit) pair is mismatched.
 
@@ -542,33 +567,51 @@ def _assert_currency_unit_consistent(meta: "ReleaseMetadata") -> None:
 def find_or_create_gacc_release(meta: "ReleaseMetadata", release_kind: str) -> int:
     """Resolve the GACC natural key (section_number, currency, period, release_kind) to
     a release id, creating the row if needed and refreshing display fields that may
-    have changed since we last saw the page (e.g. revised excel_url)."""
+    have changed since we last saw the page (e.g. revised excel_url).
+
+    On a database whose unit constraint predates the headline table, a
+    section-1 dollar page is refused by the CHECK. That is raised as
+    GaccSection1UnitNotMigrated, so the failed run's message (which the
+    held-back-release alert repeats) names the migration instead of quoting
+    a constraint."""
     _assert_currency_unit_consistent(meta)
-    with transaction() as conn, conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO releases (
-                source, section_number, currency, period, release_kind,
-                description, title, source_url, publication_date, unit, excel_url
-            ) VALUES ('gacc', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (section_number, currency, period, release_kind) WHERE source = 'gacc'
-            DO UPDATE SET
-                last_seen_at     = now(),
-                source_url       = EXCLUDED.source_url,
-                publication_date = COALESCE(EXCLUDED.publication_date, releases.publication_date),
-                title            = COALESCE(EXCLUDED.title,            releases.title),
-                description      = COALESCE(EXCLUDED.description,      releases.description),
-                unit             = COALESCE(EXCLUDED.unit,             releases.unit),
-                excel_url        = COALESCE(EXCLUDED.excel_url,        releases.excel_url)
-            RETURNING id
-            """,
-            (
-                meta.section_number, meta.currency, meta.period, release_kind,
-                meta.description, meta.title, meta.source_url,
-                meta.publication_date, meta.unit, meta.excel_url,
-            ),
-        )
-        return cur.fetchone()[0]
+    try:
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO releases (
+                    source, section_number, currency, period, release_kind,
+                    description, title, source_url, publication_date, unit, excel_url
+                ) VALUES ('gacc', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (section_number, currency, period, release_kind) WHERE source = 'gacc'
+                DO UPDATE SET
+                    last_seen_at     = now(),
+                    source_url       = EXCLUDED.source_url,
+                    publication_date = COALESCE(EXCLUDED.publication_date, releases.publication_date),
+                    title            = COALESCE(EXCLUDED.title,            releases.title),
+                    description      = COALESCE(EXCLUDED.description,      releases.description),
+                    unit             = COALESCE(EXCLUDED.unit,             releases.unit),
+                    excel_url        = COALESCE(EXCLUDED.excel_url,        releases.excel_url)
+                RETURNING id
+                """,
+                (
+                    meta.section_number, meta.currency, meta.period, release_kind,
+                    meta.description, meta.title, meta.source_url,
+                    meta.publication_date, meta.unit, meta.excel_url,
+                ),
+            )
+            return cur.fetchone()[0]
+    except psycopg2.errors.CheckViolation as e:
+        if (meta.section_number == 1 and meta.currency == "USD"
+                and e.diag.constraint_name == "releases_gacc_unit_consistent"):
+            raise GaccSection1UnitNotMigrated(
+                f"GACC headline totals in dollars for {meta.period:%Y-%m} not "
+                f"stored: this database's unit constraint predates the headline "
+                f"table and refuses its unit ({meta.unit!r}). Apply "
+                f"{GACC_SECTION1_UNIT_MIGRATION}; the page is retried at the "
+                f"next walk. Nothing was stored. ({meta.source_url})"
+            ) from e
+        raise
 
 
 _OBS_INSERT_COLS = (

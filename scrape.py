@@ -238,6 +238,12 @@ def replay_gacc_snapshots(
     hand signal. Idempotent: replayed successes are terminal, so a re-run
     skips them (same guard as the walker).
 
+    Dollar headline pages (section 1) are held back, counted under
+    `needs_migration` and named in the inventory, on a database whose unit
+    constraint does not yet accept their unit. Nothing is written for them
+    and their terminal state is left alone, so the replay picks them up once
+    the migration is applied.
+
     Order of persistence. Every page is parsed first, then persisted sorted by
     (section, currency, period, publication date, first fetch, URL). GACC
     sometimes posts a second page for a release it has already published;
@@ -256,6 +262,7 @@ def replay_gacc_snapshots(
         "still_no_parser": 0, "skipped_missing_title_fields": 0,
         "currency_unit_mismatch": 0,
         "floor_failed": 0, "empty_parse": 0, "errored": 0,
+        "needs_migration": 0,
     }
 
     def _note(url, snapshot_id, outcome, meta=None, detail=None) -> None:
@@ -382,11 +389,27 @@ def replay_gacc_snapshots(
         c[3].metadata.publication_date or date.min, c[2], c[0],
     ))
 
+    # Section 1 prints dollars in a unit the releases table refuses until
+    # db.GACC_SECTION1_UNIT_MIGRATION is applied. Without this check each
+    # dollar headline page would fail at insert: one stack trace and one
+    # 'failed' run per page, about ninety of them. Hold them back and say why,
+    # on a dry run too, so the inventory shows it before anything is written.
+    hold_section1_usd = (
+        any(c[3].metadata.section_number == 1 and c[3].metadata.currency == "USD"
+            for c in candidates)
+        and not db.gacc_section1_usd_unit_accepted()
+    )
+
     # Values of the page already applied for each release key in this run, so
     # a second page for the same release can be reported as agreeing or not.
     applied: dict[tuple, dict[tuple, Any]] = {}
     for url, snapshot_id, _first_fetched_at, result in candidates:
         meta = result.metadata
+        if hold_section1_usd and meta.section_number == 1 and meta.currency == "USD":
+            counts["needs_migration"] += 1
+            _note(url, snapshot_id, "needs_migration", meta,
+                  detail=f"apply {db.GACC_SECTION1_UNIT_MIGRATION}, then replay again")
+            continue
         log.info("Replay: parsed %d observations from %s (section %d, %s, %s)",
                  len(result.observations), url, meta.section_number,
                  meta.currency, meta.period.isoformat())
@@ -462,9 +485,19 @@ def format_replay_inventory(outcomes: list[dict[str, Any]]) -> str:
             "  missing inside that span: "
             + (", ".join(f"{p:%Y-%m}" for p in missing) if missing else "none")
         )
+    held = [o for o in outcomes if o["outcome"] == "needs_migration"]
+    if held:
+        months = sorted({o["period"] for o in held})
+        lines.append(
+            f"NOT STORED: {len(held)} headline totals page(s) in dollars "
+            f"({months[0]:%Y-%m} to {months[-1]:%Y-%m}). This database's unit "
+            f"constraint predates the headline table. Apply "
+            f"{db.GACC_SECTION1_UNIT_MIGRATION}, then run the replay again."
+        )
     attention = [
         o for o in outcomes
-        if o["outcome"] not in ("persisted", "would_persist") or o["detail"]
+        if o["outcome"] not in ("persisted", "would_persist", "needs_migration")
+        or (o["detail"] and o["outcome"] != "needs_migration")
     ]
     if attention:
         lines.append("pages needing a look:")
@@ -888,6 +921,22 @@ def eurostat_current_totals(*, dry_run: bool = False, force: bool = False,
     if held:
         lines.append(f"WARNING: {held}")
     return "\n".join(lines)
+
+
+def _gacc_headline_unit_warning() -> str | None:
+    """A line for the run report while this database cannot store GACC's
+    headline totals in dollars, because db.GACC_SECTION1_UNIT_MIGRATION has
+    not been applied. Said on every run, so that it is read before the next
+    GACC release and not on the morning of it. None once it is applied."""
+    try:
+        if db.gacc_section1_usd_unit_accepted():
+            return None
+    except Exception:
+        log.exception("GACC unit-constraint check failed (continuing)")
+        return None
+    return ("WARNING: GACC's headline totals in dollars cannot be stored by "
+            f"this database yet. Apply {db.GACC_SECTION1_UNIT_MIGRATION} "
+            "before the next GACC release.")
 
 
 def _eurostat_current_step(where: str) -> str | None:
@@ -2486,6 +2535,9 @@ def main() -> None:
         for line in europe_lines:
             print(line)
         print(gacc_summary)
+        unit_warning = _gacc_headline_unit_warning()
+        if unit_warning:
+            print(unit_warning)
         # Then the findings path on its own final line, so a brittle wrapper
         # can still capture it (empty string on a no-op).
         print(result.findings_path or "")

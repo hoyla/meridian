@@ -563,6 +563,29 @@ def test_a_failed_read_and_a_failed_refresh_are_reported_and_sink_nothing(
     assert out[5:] == ["", ""]
 
 
+def test_a_database_without_the_unit_migration_is_said_on_every_run(
+        cycle, monkeypatch, capsys):
+    """Between the merge and the migration, production cannot store GACC's
+    dollar headline table. The run report says so, with the file to apply,
+    after the GACC line and before the final path line that wrappers read."""
+    import db
+    cx.seed_stored_months(cycle["conn"])
+    _serve(monkeypatch, _body())
+    _Main(monkeypatch)
+    out = _run(capsys)
+    assert not any("headline totals in dollars" in line for line in out)
+
+    monkeypatch.setattr(db, "gacc_section1_usd_unit_accepted", lambda: False)
+    _Main(monkeypatch)
+    out = _run(capsys)
+    at = next(n for n, line in enumerate(out) if line.startswith("GACC update: "))
+    assert out[at + 1] == (
+        "WARNING: GACC's headline totals in dollars cannot be stored by this "
+        f"database yet. Apply {db.GACC_SECTION1_UNIT_MIGRATION} before the next "
+        "GACC release.")
+    assert out[at + 2:] == ["", ""]
+
+
 def test_the_main_cycle_carries_the_warning_when_it_writes_an_export():
     result = periodic.PeriodicRunResult(
         action_taken=True, reason="new export written", data_period=OCT,

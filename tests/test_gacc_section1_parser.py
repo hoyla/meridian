@@ -664,3 +664,181 @@ def test_replay_does_not_persist_a_floor_failure(clean_db, test_db_url):
         # The terminal state is left alone: no new run of any status.
         cur.execute("SELECT array_agg(status) FROM scrape_runs")
         assert cur.fetchone()[0] == ["no_parser"]
+
+
+# ---------------------------------------------------------------------------
+# A database where migrations/2026-12-16-gacc-section1-unit-pair.sql has not
+# been applied yet. Production is in that state between the merge and the
+# migration, so what the new code does there is tested, not assumed.
+# ---------------------------------------------------------------------------
+
+_UNIT_CONSTRAINT_BEFORE_THE_MIGRATION = (
+    "CHECK (source <> 'gacc' OR unit IS NULL "
+    "OR (currency = 'CNY' AND unit = 'CNY 100 Million') "
+    "OR (currency = 'USD' AND unit = 'USD1 Million'))"
+)
+
+
+def _unit_constraint(cur) -> str:
+    cur.execute(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+        "WHERE conname = 'releases_gacc_unit_consistent'")
+    return cur.fetchone()[0]
+
+
+def _rule(definition: str) -> str:
+    """The constraint's rule without a trailing NOT VALID. Another test
+    (test_anomalies, the unrecognised-unit case) leaves the constraint marked
+    NOT VALID, which changes what is checked for rows already stored and not
+    the rule itself."""
+    return definition.removesuffix(" NOT VALID")
+
+
+def _apply_the_unit_migration(test_db_url) -> None:
+    """Run the migration file itself, as psql would."""
+    sql = (Path(db.__file__).parent / db.GACC_SECTION1_UNIT_MIGRATION).read_text()
+    conn = psycopg2.connect(test_db_url)
+    conn.autocommit = True  # the file carries its own BEGIN and COMMIT
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def before_the_unit_migration(clean_db, test_db_url):
+    """The releases table with the unit constraint as main had it before
+    2026-12-16. The current definition is read from the catalogue first and
+    put back afterwards whatever the test did, so no later test sees the old
+    rule."""
+    with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
+        current = _unit_constraint(cur)
+        cur.execute("ALTER TABLE releases DROP CONSTRAINT releases_gacc_unit_consistent")
+        cur.execute("ALTER TABLE releases ADD CONSTRAINT releases_gacc_unit_consistent "
+                    + _UNIT_CONSTRAINT_BEFORE_THE_MIGRATION)
+    try:
+        yield
+    finally:
+        with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
+            cur.execute("ALTER TABLE releases DROP CONSTRAINT releases_gacc_unit_consistent")
+            cur.execute(
+                f"ALTER TABLE releases ADD CONSTRAINT releases_gacc_unit_consistent {current}")
+
+
+def test_the_schema_accepts_the_headline_tables_dollar_unit(clean_db):
+    assert db.gacc_section1_usd_unit_accepted()
+    assert scrape._gacc_headline_unit_warning() is None
+
+
+def test_the_run_report_names_the_migration_while_it_is_missing(before_the_unit_migration):
+    line = scrape._gacc_headline_unit_warning()
+    assert line.startswith("WARNING: ") and db.GACC_SECTION1_UNIT_MIGRATION in line
+
+
+def test_replay_holds_dollar_headline_pages_until_the_migration_is_applied(
+    before_the_unit_migration, test_db_url,
+):
+    """Run before the migration, the replay must not try the dollar pages:
+    each would fail at insert and leave a 'failed' run behind (about ninety of
+    them in production). It stores the yuan pages, says which pages it held
+    and which file to apply, and picks the held pages up afterwards."""
+    assert not db.gacc_section1_usd_unit_accepted()
+    for name in (NOV2026, JUN2019, JANFEB2020):
+        _seed_no_parser(URLS[name], _bytes(name))
+
+    # The dry run shows the hold before anything is written.
+    outcomes: list[dict] = []
+    dry = scrape.replay_gacc_snapshots(dry_run=True, outcomes=outcomes)
+    assert dry["needs_migration"] == 2 and dry["persisted"] == 1 and dry["errored"] == 0
+    inventory = scrape.format_replay_inventory(outcomes)
+    assert ("NOT STORED: 2 headline totals page(s) in dollars (2019-06 to 2026-11)"
+            in inventory)
+    assert db.GACC_SECTION1_UNIT_MIGRATION in inventory
+    assert "section 1 CNY: 1 page(s)" in inventory and "section 1 USD" not in inventory
+    assert "pages needing a look" not in inventory  # the hold is said once, above
+
+    outcomes = []
+    real = scrape.replay_gacc_snapshots(outcomes=outcomes)
+    assert real["needs_migration"] == 2 and real["persisted"] == 1 and real["errored"] == 0
+    with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT currency, count(*) FROM releases GROUP BY 1")
+        assert cur.fetchall() == [("CNY", 1)]
+        cur.execute("SELECT count(*) FROM scrape_runs WHERE status = 'failed'")
+        assert cur.fetchone()[0] == 0
+    # The held pages keep their terminal state, so the walker goes on skipping
+    # them and the replay still sees them.
+    for name in (NOV2026, JUN2019):
+        assert db.gacc_release_url_already_processed(URLS[name]) == "no_parser"
+
+    _apply_the_unit_migration(test_db_url)
+    assert db.gacc_section1_usd_unit_accepted()
+    after = scrape.replay_gacc_snapshots()
+    assert after["urls_considered"] == 2 and after["persisted"] == 2
+    assert after["needs_migration"] == 0
+    with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT currency, unit, count(*) FROM releases GROUP BY 1, 2 ORDER BY 1")
+        assert cur.fetchall() == [
+            ("CNY", "CNY 100 Million", 1), ("USD", "USD 100 Million", 2)]
+
+
+def test_a_live_dollar_headline_page_before_the_migration_names_the_migration(
+    before_the_unit_migration, test_db_url, monkeypatch,
+):
+    """On a live walk the page is fetched and its bytes kept; the insert is
+    refused by the old constraint. The run is 'failed' (so it is retried and
+    reported as held back) and its message says which migration to apply.
+    Nothing is stored for the release. Once the migration is applied the next
+    walk stores it."""
+    url = URLS[NOV2026]
+    monkeypatch.setattr(
+        api_client, "fetch", lambda u, *a, **k: _fetch_result(u, _bytes(NOV2026)))
+
+    scrape.scrape_release(url)
+    with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT status, error_message FROM scrape_runs ORDER BY id DESC LIMIT 1")
+        status, message = cur.fetchone()
+        assert status == "failed"
+        assert db.GACC_SECTION1_UNIT_MIGRATION in message
+        assert "2026-11" in message and "Nothing was stored" in message
+        assert "violates check constraint" not in message
+        cur.execute("SELECT (SELECT count(*) FROM releases), (SELECT count(*) FROM observations)")
+        assert cur.fetchone() == (0, 0)
+        cur.execute("SELECT count(*) FROM source_snapshots")
+        assert cur.fetchone()[0] == 1  # the fetched bytes are kept all the same
+    assert db.gacc_release_url_already_processed(url) is None  # so it is retried
+
+    _apply_the_unit_migration(test_db_url)
+    scrape.scrape_release(url)
+    with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT status FROM scrape_runs ORDER BY id DESC LIMIT 1")
+        assert cur.fetchone()[0] == "success"
+        rows = _stored(cur)
+    assert len(rows) == 8 and {r[4] for r in rows} == {"USD 100 Million"}
+
+
+def test_a_yuan_headline_page_is_stored_before_the_migration(
+    before_the_unit_migration, test_db_url, monkeypatch,
+):
+    monkeypatch.setattr(
+        api_client, "fetch", lambda u, *a, **k: _fetch_result(u, _bytes(JANFEB2020)))
+    scrape.scrape_release(URLS[JANFEB2020])
+    with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT status FROM scrape_runs ORDER BY id DESC LIMIT 1")
+        assert cur.fetchone()[0] == "success"
+        cur.execute("SELECT currency, unit FROM releases")
+        assert cur.fetchall() == [("CNY", "CNY 100 Million")]
+
+
+def test_the_unit_migration_leaves_the_schemas_own_constraint(clean_db, test_db_url):
+    """schema.sql is what CI loads and the migration is what a live database
+    gets. Applied to a database that already has the schema's rule, the
+    migration must leave the same rule (it is idempotent)."""
+    with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
+        before = _rule(_unit_constraint(cur))
+    _apply_the_unit_migration(test_db_url)
+    _apply_the_unit_migration(test_db_url)
+    with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
+        assert _rule(_unit_constraint(cur)) == before
+        assert "USD 100 Million" in before and "USD1 Million" in before

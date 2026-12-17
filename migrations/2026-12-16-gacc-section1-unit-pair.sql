@@ -23,9 +23,15 @@
 -- Apply BEFORE the first run of the new code that ingests section 1
 -- (`scrape.py --gacc-replay-snapshots`, or the next live GACC walk):
 --   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/2026-12-16-gacc-section1-unit-pair.sql
--- Until it is applied, a section-1 USD page fails at insert with a CHECK
--- violation and is recorded 'failed' (nothing is stored wrongly); CNY pages
--- are unaffected.
+-- Until it is applied nothing is stored wrongly, and three places say so:
+--   * a section-1 USD page met on a live walk is refused at insert, and its
+--     run is recorded 'failed' with a message naming this file (it is
+--     retried at each walk);
+--   * the replay holds section-1 USD pages back and names this file in its
+--     inventory, on a dry run too;
+--   * `scrape.py --periodic-run` prints a WARNING line naming this file on
+--     every run.
+-- CNY pages are unaffected.
 
 BEGIN;
 
