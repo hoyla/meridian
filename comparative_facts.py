@@ -30,8 +30,14 @@ dev_notes/2026-12-16-comparative-facts-and-published-figures.md)
 * Printed and computed rates are kept side by side. A comparison of rates
   uses one basis throughout: the source's printed rates only when every month
   in the window has one, otherwise rates computed from the stored figures.
-* Every figure is a first print (Meridian reads each month once), and the
-  finding says so.
+* Every finding says what footing its months are on (`detail.vintage`).
+  GACC months are first releases, each read from its own release page.
+  Eurostat's EU-27 lines are computed on Eurostat's current series, read from
+  its data service and kept as dated versions (eurostat_current.py), because
+  the months Meridian stored have drifted 3% to 6% from Eurostat's revised
+  figures; where that series does not reach the month, only the month's own
+  figure is given and the comparisons are marked withheld. HMRC months are as
+  first stored, and say so.
 * A combined January-February figure is never split. In an all-months
   comparison it is compared as its two-month mean, which can prove that a
   later month did NOT beat it (the larger of two numbers is at least their
@@ -80,6 +86,24 @@ MIN_WINDOW_FOR_RECORD_MONTHS = 36
 # (Production, November 2026: China's surplus with the EU read "$34.8bn, the
 # largest ...; the previous high was a surplus of $34.8bn".)
 NARROW_RECORD_MARGIN = 0.005
+# The same rule for a series whose latest months the source is still
+# revising. Measured on 16 December 2026 against the months as first stored:
+# Eurostat had moved August 2026 imports from China by 1.4%, September 2026
+# by 0.6%, and exports for those months by 1.5% and 0.9%. A record that beats
+# a month of the last year by less than this is one revision from reversing.
+NARROW_RECORD_MARGIN_REVISED_SERIES = 0.015
+# A release-day rate on the source's current series sets a first figure
+# against revised ones. Beside it the finding records how far the source has
+# moved the twelve months before the month since Meridian first stored each
+# (detail.vintage.first_stored.twelve_before). At least this many of the
+# twelve must be held on both footings for the record to be kept.
+# Why it matters, from Eurostat's own pages: its release of 13 February 2026
+# gave EU-27 imports from China in December 2025 as 45.2bn euros, up 10.2%;
+# its series as published on 16 December 2026 gives 47.4bn, up 13.8%.
+REVISION_RECORD_MIN_MONTHS = 6
+# A difference that would print as 0.0% is not a revision a reader can use
+# (and can be a euro of rounding between two files).
+REVISION_SHOWN_MIN = 0.0005
 # A same-month comparison ("the lowest October") needs this many years.
 MIN_YEARS_SAME_MONTH = 5
 # A run of rises or falls is notable from this many periods. Three was
@@ -260,7 +284,13 @@ class Wording:
     positive_noun: str = "surplus"
     negative_noun: str = "deficit"
     holder: str = "first-release data held"
+    # How the figures a computed rate rests on are named ("on rates computed
+    # from ...").
+    figures: str = "the stored first-release figures"
     total_note: str | None = None
+    # Below this margin over the previous high (low), a record is worded "by
+    # a narrow margin" with both figures.
+    narrow_margin: float = NARROW_RECORD_MARGIN
 
 
 class Series:
@@ -774,7 +804,7 @@ class _Calc:
                     runner_month = self._month_words(date.fromisoformat(runner["period"]))
                     if runner["value"]:
                         margin = abs(a.value - runner["value"]) / abs(runner["value"])
-                    narrow = margin is not None and margin < NARROW_RECORD_MARGIN
+                    narrow = margin is not None and margin < self.w.narrow_margin
                     if narrow:
                         # Print both figures at the first precision that
                         # tells them apart (the usual one, then one and two
@@ -978,7 +1008,7 @@ class _Calc:
                 words = "steepest year-on-year fall" if r < 0 else "slowest year-on-year growth"
             basis_words = (
                 "on the source's printed rates" if self.rate_basis == "printed"
-                else "on rates computed from the stored first-release figures"
+                else f"on rates computed from {self.w.figures}"
             )
             evidence = [_evidence(a.period, a.value, a.obs_ids, "anchor", months=a.months)]
             if window_record:
@@ -1641,6 +1671,10 @@ class _Calc:
         return {
             "start": self.window_first_month.isoformat(),
             "end": self.a.period.isoformat(),
+            # Whose figures the window is ("Eurostat's current figures",
+            # "first-release data held"), for wording built later from the
+            # stored finding.
+            "holder": self.w.holder,
             "months": self.window_months(),
             "n_points": len(self.upto),
             "combined_jan_feb_years": blocks,
@@ -1728,6 +1762,35 @@ def facts_digest(bases: dict[str, dict]) -> str:
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
 
 
+def inputs_digest(bases: dict[str, "Series"], anchor: date) -> str:
+    """A stable digest of every figure a finding at `anchor` can rest on:
+    each currency's months up to the anchor, with their printed rates, and
+    the source's published cumulatives.
+
+    `facts_digest` covers what is claimed, not the figures behind it, so a
+    revision to an earlier month that moves a running total, a twelve-month
+    sum or the size of a previous high would leave it unchanged. For series
+    whose earlier months the source revises (Eurostat's current series),
+    that would keep a stale finding live. With this in the value signature,
+    a change to any input produces a new version of the finding, and a
+    re-read that changes nothing confirms the existing one."""
+    rows = []
+    for ccy in sorted(bases):
+        series = bases[ccy]
+        for p in series.points:
+            if p.period <= anchor:
+                rows.append([ccy, "m", p.period.isoformat(), p.months,
+                             round(p.value, 2), p.printed_yoy, p.printed_mom,
+                             bool(p.derived)])
+        for month in sorted(series.ytd):
+            if month <= anchor:
+                c = series.ytd[month]
+                rows.append([ccy, "ytd", month.isoformat(), c.months,
+                             round(c.value, 2), c.printed_yoy, None, False])
+    blob = json.dumps(rows, separators=(",", ":"))
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
+
+
 # ===========================================================================
 # Lines: the series that get a set of facts
 # ===========================================================================
@@ -1806,6 +1869,30 @@ _GACC_SUBJECT_NAMES = {
 }
 
 
+# What footing a line's months are on.
+#   first_release:  each month from the source's own first release of it
+#                   (GACC: one release page per month).
+#   first_stored:   each month as Meridian stored it when the month was first
+#                   read, never read again (Eurostat's and HMRC's monthly
+#                   files). The source has revised since.
+#   source_current: the whole series as the source publishes it on one day,
+#                   read from its data service and kept as a dated version
+#                   (eurostat_current.py).
+VINTAGE_FIRST_RELEASE = "first_release"
+VINTAGE_FIRST_STORED = "first_stored"
+VINTAGE_SOURCE_CURRENT = "source_current"
+
+# What was measured when the stored Eurostat months were compared with
+# Eurostat's current series, month by month from January 2019. It is the
+# reason comparisons on stored Eurostat months are withheld, and is quoted
+# with its date wherever the pages say so.
+EUROSTAT_DRIFT_MEASURED = (
+    "measured on 16 December 2026: Eurostat's current figures for EU-27 "
+    "imports from China stood 3% to 6% above the stored ones for 2025 and "
+    "for January to July 2026"
+)
+
+
 @dataclass
 class Line:
     """One series to compute facts for, in one or more published currencies."""
@@ -1829,6 +1916,21 @@ class Line:
     # Where a month is thousands of source rows (HMRC), points carry no ids
     # and this fetches them for the months a finding actually cites.
     ids_resolver: Any = None
+    # What footing the series' months are on: a dict with `basis` (one of
+    # the VINTAGE_* values below) and, for a series read from the source's
+    # data service, which version it is and the month it reaches. None means
+    # first releases. See _vintage_block.
+    vintage: dict | None = None
+    # period -> the value Meridian first stored for the month, where the
+    # series itself is a later version of the source's figures. Kept beside
+    # the series, never merged into it.
+    first_stored: dict | None = None
+    # period -> ids of the observations behind each first-stored value, so
+    # the comparison with what Meridian first stored can be drilled into.
+    first_stored_ids: dict | None = None
+    # periods -> ids of the vintage rows behind those months (a series read
+    # from the source's data service cites those rows, not observations).
+    vintage_rows: Any = None
 
 
 def _slug(text: str) -> str:
@@ -2367,91 +2469,239 @@ def _series_from_totals(totals: dict, floor: date | None) -> Series | None:
     return Series(pts, kind="flow") if pts else None
 
 
-def load_europe_lines() -> list[Line]:
+def _eurostat_current(partners: tuple) -> dict | None:
+    """The latest version held of Eurostat's current series, summed over a
+    partner set: {'meta': VintageMeta, 'import': {period: (value, row_ids)},
+    'export': {...}}. None when no version is held (or the tables are not
+    there yet), and the EU-27 lines then rest on the stored months."""
+    import anomalies
+    import eurostat_current
+
+    with anomalies._conn() as conn, conn.cursor() as cur:
+        meta = eurostat_current.latest_vintage(cur)
+        if meta is None:
+            return None
+        got = {"meta": meta}
+        for flow in ("import", "export"):
+            got[flow] = eurostat_current.totals(cur, meta.id, flow, tuple(partners))
+    if not got["import"] or not got["export"]:
+        return None
+    return got
+
+
+def _merge_current(current: dict, stored: dict, covers_to: date) -> dict:
+    """One series from two: Eurostat's current figures up to the month that
+    version reaches, then the stored month(s) after it. A month the current
+    series reaches is never taken from the stored figures, so the two are
+    never mixed inside the span that comparisons are made over."""
+    out = {p: (v, ()) for p, (v, _ids) in current.items() if p <= covers_to}
+    for p, (v, ids) in stored.items():
+        if p > covers_to:
+            out[p] = (v, tuple(ids))
+    return out
+
+
+def load_europe_lines(reporters: tuple = ("eu27", "uk")) -> list[Line]:
     """EU-27 (Eurostat, euros) and UK (HMRC, sterling) trade with China:
     imports, exports and the balance, for China alone and for China with
-    Hong Kong and Macao."""
+    Hong Kong and Macao. `reporters` limits which of the two are read.
+
+    The EU-27 lines are built on Eurostat's current series where a version
+    of it is held (eurostat_current.py), with the months Meridian first
+    stored kept beside it. With no version held they are built on the stored
+    months and marked so that no comparison from them reaches a page: the
+    stored months have drifted from Eurostat's revised figures by several
+    per cent (EUROSTAT_DRIFT_MEASURED). The UK lines are on the stored
+    months; their drift has not been measured."""
     import anomalies
 
     floor = anomalies.CHINA_SHARE_MIN_ANCHOR
     lines: list[Line] = []
-    scope_words = {"cn_only": "China", "cn_hk_mo": "China, Hong Kong and Macao"}
     for scope, partners in anomalies.TRADE_BALANCE_PARTNER_SCOPES.items():
-        partner_words = scope_words.get(scope, scope)
-        for reporter in ("eu27", "uk"):
+        for reporter in reporters:
             if reporter == "eu27":
-                family, ccy, who, whose = "eurostat", "EUR", "EU-27", "the EU-27's"
-                imp_t = anomalies._eurostat_bloc_allgoods_totals("import", partners)
-                exp_t = anomalies._eurostat_bloc_allgoods_totals("export", partners)
-                eur_imp = eur_exp = None
-                notes = [
-                    "Eurostat all-goods totals (product 000TOTAL), EU-27 reporters. "
-                    "Imports are valued CIF and exports FOB.",
-                    "Series start in January 2019: the stored 2017 and 2018 rows are "
-                    "duplicated and are not used.",
-                ]
-                caveats = ["first_print"]
+                lines += eu27_lines(
+                    scope, partners,
+                    anomalies._eurostat_bloc_allgoods_totals("import", partners),
+                    anomalies._eurostat_bloc_allgoods_totals("export", partners),
+                    _eurostat_current(tuple(partners)), floor=floor)
+            elif reporter == "uk":
+                lines += uk_lines(
+                    scope, partners,
+                    _hmrc_allgoods_totals("import", partners),
+                    _hmrc_allgoods_totals("export", partners), floor=floor)
+    return lines
+
+
+_SCOPE_WORDS = {"cn_only": "China", "cn_hk_mo": "China, Hong Kong and Macao"}
+
+
+def eu27_lines(scope: str, partners, stored_imp: dict, stored_exp: dict,
+               current: dict | None, *, floor: date | None = None) -> list[Line]:
+    """The three EU-27 lines for one partner scope.
+
+    `stored_imp` / `stored_exp`: {period: (value_eur, observation ids)}, the
+    months as Meridian first stored them. `current`: the latest version held
+    of Eurostat's current series ({'meta', 'import', 'export'}, see
+    `_eurostat_current`), or None. No database is read here, so the lines
+    can be built from fixtures exactly as a run builds them."""
+    if current is not None and stored_imp and stored_exp:
+        meta = current["meta"]
+        # A month Eurostat's service already carries but whose monthly file
+        # Meridian has not ingested is left out: the briefing's month is the
+        # latest ingested one, and every other figure on the page is for it.
+        latest_stored = min(max(stored_imp), max(stored_exp))
+        current = dict(current, **{
+            flow: {p: v for p, v in current[flow].items() if p <= latest_stored}
+            for flow in ("import", "export")})
+        imp_t = _merge_current(current["import"], stored_imp, meta.last_period)
+        exp_t = _merge_current(current["export"], stored_exp, meta.last_period)
+        vintage = dict(meta.as_dict(), basis=VINTAGE_SOURCE_CURRENT)
+        first_stored = {
+            "import": {p: v for p, (v, _i) in stored_imp.items()},
+            "export": {p: v for p, (v, _i) in stored_exp.items()},
+            "ids": {
+                "import": {p: tuple(i) for p, (_v, i) in stored_imp.items()},
+                "export": {p: tuple(i) for p, (_v, i) in stored_exp.items()},
+            },
+        }
+        rows_by_flow = {
+            flow: {p: list(ids) for p, (_v, ids) in current[flow].items()}
+            for flow in ("import", "export")
+        }
+        holder = figures = "Eurostat's current figures"
+        narrow = NARROW_RECORD_MARGIN_REVISED_SERIES
+        notes = [
+            "Eurostat all-goods totals (product TOTAL) for the EU-27 as a "
+            "whole, from Eurostat's Comext data service. Imports are valued "
+            "CIF and exports FOB.",
+            "The series is read from January 2019.",
+        ]
+    else:
+        imp_t, exp_t = stored_imp, stored_exp
+        first_stored = rows_by_flow = None
+        vintage = {"basis": VINTAGE_FIRST_STORED, "withhold_comparisons": True,
+                   "why": "eurostat_current_series_not_read"}
+        holder = "data held"
+        figures = "the figures as Meridian first stored them"
+        narrow = NARROW_RECORD_MARGIN
+        notes = [
+            "Eurostat all-goods totals (product 000TOTAL), EU-27 reporters. "
+            "Imports are valued CIF and exports FOB.",
+            "Series start in January 2019: the stored 2017 and 2018 rows are "
+            "duplicated and are not used.",
+        ]
+    return _europe_lines(
+        "eurostat", "eu27", scope, partners, "EUR", "EU-27", "the EU-27's",
+        imp_t, exp_t, floor=floor, vintage=vintage, first_stored=first_stored,
+        rows_by_flow=rows_by_flow, holder=holder, figures=figures, notes=notes,
+        caveats=[], narrow_margin=narrow)
+
+
+def uk_lines(scope: str, partners, uk_imp: dict, uk_exp: dict, *,
+             floor: date | None = None, ids_resolver: Any = "hmrc") -> list[Line]:
+    """The three UK lines for one partner scope. `uk_imp` / `uk_exp`:
+    {period: (value_gbp, value_eur)} as `_hmrc_allgoods_totals` returns.
+    `ids_resolver='hmrc'` cites HMRC's stored rows by month on demand; pass
+    None for lines built from fixtures."""
+    imp_t = {p: (v[0], ()) for p, v in uk_imp.items()}
+    exp_t = {p: (v[0], ()) for p, v in uk_exp.items()}
+    notes = [
+        "HMRC Overseas Trade Statistics, summed over commodity detail. HMRC "
+        "suppresses some values, so this can sit a little below its "
+        "published UK-China total.",
+        "A single UK month can be moved by one-off shipments (gold, "
+        "aircraft, machinery): check the commodity detail before reading a "
+        "monthly record as a trend.",
+    ]
+    return _europe_lines(
+        "hmrc", "uk", scope, partners, "GBP", "UK", "the UK's", imp_t, exp_t,
+        floor=floor,
+        vintage={"basis": VINTAGE_FIRST_STORED, "drift": "not_measured"},
+        first_stored=None, rows_by_flow=None, holder="data held",
+        figures="the figures as Meridian first stored them", notes=notes,
+        caveats=["uk_single_month_lumpy"],
+        eur_imp={p: v[1] for p, v in uk_imp.items()},
+        eur_exp={p: v[1] for p, v in uk_exp.items()},
+        hmrc_ids=(ids_resolver == "hmrc"))
+
+
+def _europe_lines(family: str, reporter: str, scope: str, partners, ccy: str,
+                  who: str, whose: str, imp_t: dict, exp_t: dict, *,
+                  floor: date | None, vintage: dict, first_stored: dict | None,
+                  rows_by_flow: dict | None, holder: str, figures: str,
+                  notes: list, caveats: list, eur_imp: dict | None = None,
+                  eur_exp: dict | None = None, hmrc_ids: bool = False,
+                  narrow_margin: float = NARROW_RECORD_MARGIN) -> list[Line]:
+    partner_words = _SCOPE_WORDS.get(scope, scope)
+    imp = _series_from_totals(imp_t, floor)
+    exp = _series_from_totals(exp_t, floor)
+    bal = _balance_series(imp, exp)
+    subjects = {
+        "import": f"{who} imports from {partner_words}",
+        "export": f"{who} exports to {partner_words}",
+        "balance": f"{whose} goods trade balance with {partner_words}",
+    }
+    lines: list[Line] = []
+    for flow, series in (("import", imp), ("export", exp), ("balance", bal)):
+        if series is None:
+            continue
+        eur_native = None
+        if eur_imp is not None and eur_exp is not None:
+            if flow == "import":
+                eur_native = dict(eur_imp)
+            elif flow == "export":
+                eur_native = dict(eur_exp)
             else:
-                family, ccy, who, whose = "hmrc", "GBP", "UK", "the UK's"
-                uk_imp = _hmrc_allgoods_totals("import", partners)
-                uk_exp = _hmrc_allgoods_totals("export", partners)
-                imp_t = {p: (v[0], ()) for p, v in uk_imp.items()}
-                exp_t = {p: (v[0], ()) for p, v in uk_exp.items()}
-                eur_imp = {p: (v[1], ()) for p, v in uk_imp.items()}
-                eur_exp = {p: (v[1], ()) for p, v in uk_exp.items()}
-                notes = [
-                    "HMRC Overseas Trade Statistics, summed over commodity detail. "
-                    "HMRC suppresses some values, so this can sit a little below "
-                    "its published UK-China total.",
-                    "A single UK month can be moved by one-off shipments (gold, "
-                    "aircraft, machinery): check the commodity detail before "
-                    "reading a monthly record as a trend.",
-                ]
-                caveats = ["first_print", "uk_single_month_lumpy"]
-            imp = _series_from_totals(imp_t, floor)
-            exp = _series_from_totals(exp_t, floor)
-            bal = _balance_series(imp, exp)
-            subjects = {
-                "import": f"{who} imports from {partner_words}",
-                "export": f"{who} exports to {partner_words}",
-                "balance": f"{whose} goods trade balance with {partner_words}",
-            }
-            for flow, series in (("import", imp), ("export", exp), ("balance", bal)):
-                if series is None:
-                    continue
-                eur_native = None
-                if reporter == "uk" and eur_imp is not None and eur_exp is not None:
-                    if flow == "import":
-                        eur_native = {p: v for p, (v, _i) in eur_imp.items()}
-                    elif flow == "export":
-                        eur_native = {p: v for p, (v, _i) in eur_exp.items()}
-                    else:
-                        eur_native = {p: eur_imp[p][0] - eur_exp[p][0]
-                                      for p in set(eur_imp) & set(eur_exp)}
-                lines.append(Line(
-                    key=f"{family}:{reporter}:{scope}:{flow}",
-                    family=family, flow=flow, subject=subjects[flow],
-                    entity={"reporter_scope": reporter, "partner_scope": scope,
-                            "partners": list(partners), "name": who},
-                    bases={ccy: series},
-                    wordings={ccy: Wording(
-                        subject=subjects[flow], currency=ccy,
-                        kind="balance" if flow == "balance" else "flow",
-                        # Imports minus exports: a positive balance is a deficit.
-                        positive_noun="deficit", negative_noun="surplus",
-                    )},
-                    primary_order=(ccy,),
-                    anchors=sorted(p.period for p in series.points),
-                    fixed_place="eu" if reporter == "eu27" else "uk",
-                    notes=list(notes), caveat_codes=list(caveats),
-                    eur_native=eur_native,
-                    partner_key=f"{family}:{reporter}:{scope}",
-                    ids_resolver=(
-                        (lambda periods, _f=flow, _p=tuple(partners): _hmrc_ids(
-                            ("import", "export") if _f == "balance" else (_f,), _p, periods))
-                        if reporter == "uk" else None
-                    ),
-                ))
+                eur_native = {p: eur_imp[p] - eur_exp[p]
+                              for p in set(eur_imp) & set(eur_exp)}
+        stored_for_flow = stored_ids = None
+        if first_stored is not None:
+            ids = first_stored.get("ids") or {"import": {}, "export": {}}
+            if flow == "balance":
+                both = set(first_stored["import"]) & set(first_stored["export"])
+                stored_for_flow = {p: first_stored["import"][p] - first_stored["export"][p]
+                                   for p in both}
+                stored_ids = {p: tuple(sorted(set(ids["import"].get(p, ()))
+                                              | set(ids["export"].get(p, ()))))
+                              for p in both}
+            else:
+                stored_for_flow = dict(first_stored[flow])
+                stored_ids = dict(ids[flow])
+        vintage_rows = None
+        if rows_by_flow is not None:
+            flows = ("import", "export") if flow == "balance" else (flow,)
+            vintage_rows = (
+                lambda periods, _fl=flows, _rows=rows_by_flow: sorted(
+                    {i for f in _fl for p in periods for i in _rows[f].get(p, ())})
+            )
+        lines.append(Line(
+            key=f"{family}:{reporter}:{scope}:{flow}",
+            family=family, flow=flow, subject=subjects[flow],
+            entity={"reporter_scope": reporter, "partner_scope": scope,
+                    "partners": list(partners), "name": who},
+            bases={ccy: series},
+            wordings={ccy: Wording(
+                subject=subjects[flow], currency=ccy,
+                kind="balance" if flow == "balance" else "flow",
+                # Imports minus exports: a positive balance is a deficit.
+                positive_noun="deficit", negative_noun="surplus",
+                holder=holder, figures=figures, narrow_margin=narrow_margin,
+            )},
+            primary_order=(ccy,),
+            anchors=sorted(p.period for p in series.points),
+            fixed_place="eu" if reporter == "eu27" else "uk",
+            notes=list(notes), caveat_codes=list(caveats),
+            eur_native=eur_native,
+            partner_key=f"{family}:{reporter}:{scope}",
+            ids_resolver=(
+                (lambda periods, _f=flow, _p=tuple(partners): _hmrc_ids(
+                    ("import", "export") if _f == "balance" else (_f,), _p, periods))
+                if hmrc_ids else None
+            ),
+            vintage=dict(vintage), first_stored=stored_for_flow,
+            first_stored_ids=stored_ids, vintage_rows=vintage_rows,
+        ))
     return lines
 
 
@@ -2641,15 +2891,206 @@ def _trade_12m_eur(lines_by_key: dict, line: Line, anchor: date, fx: dict) -> fl
     return total
 
 
-def _caveat_codes(line: Line, bases: dict) -> list[str]:
-    """The line's standing caveats plus the two existing GACC window caveats
-    where they apply to the months actually compared."""
+_VINTAGE_CAVEAT = {
+    "first_release": "first_print",
+    "first_stored": "first_stored",
+    "source_current": "eurostat_current_series",
+}
+
+
+def _caveat_codes(line: Line, bases: dict, vintage: dict | None = None) -> list[str]:
+    """The line's standing caveats, the caveat for the footing its months
+    are on, and the two existing GACC window caveats where they apply to the
+    months actually compared."""
     codes = list(line.caveat_codes or [])
+    if vintage:
+        withheld = vintage.get("comparisons") == "withheld"
+        # A month the current series does not reach is a stored month.
+        basis = "first_stored" if withheld else vintage.get("basis")
+        code = _VINTAGE_CAVEAT.get(basis)
+        if code and code not in codes:
+            codes.insert(0, code)
+        if withheld:
+            codes.append("comparisons_withheld")
     if any(b["window"]["combined_jan_feb_years"] for b in bases.values()):
         codes.append("jan_feb_combined")
     if any(b["window"]["derived_months"] for b in bases.values()):
         codes.append("jan_derived_from_feb")
     return codes
+
+
+def _day_words(d: date) -> str:
+    return f"{d.day} {_MONTH_NAMES[d.month - 1]} {d.year}"
+
+
+def _first_stored_block(line: Line, anchor: date, pb: dict,
+                        series: "Series | None" = None) -> dict | None:
+    """Beside figures from Eurostat's current series, what Meridian first
+    stored for the same months: the anchor, the month a year earlier, the
+    twelve months to the anchor, and each of the twelve months before the
+    anchor. It shows how far the source has revised, and what the stored
+    months would have said."""
+    stored = line.first_stored
+    if not stored:
+        return None
+
+    ids = line.first_stored_ids or {}
+
+    def one(period: date, current) -> dict | None:
+        was = stored.get(period)
+        if was is None or current is None:
+            return None
+        return {"period": period.isoformat(), "stored": was, "current": current,
+                "abs": current - was,
+                "pct": (current - was) / abs(was) if was else None,
+                "obs_ids": sorted(ids.get(period, ()))}
+
+    out: dict[str, Any] = {"anchor": one(anchor, pb["level"]["value"])}
+    yoy = pb["changes"].get("yoy") or {}
+    if yoy.get("prior_value") is not None and yoy.get("prior_period"):
+        prior_period = date.fromisoformat(yoy["prior_period"])
+        out["year_earlier"] = one(prior_period, yoy["prior_value"])
+        now, prior = stored.get(anchor), stored.get(prior_period)
+        if now is not None and prior and (prior > 0) == (now > 0):
+            out["stored_yoy_pct"] = (now - prior) / abs(prior)
+    roll = pb["changes"].get("rolling_12m") or {}
+    if roll.get("value") is not None:
+        months = [month_add(anchor, -k) for k in range(12)]
+        if all(m in stored for m in months):
+            total = sum(stored[m] for m in months)
+            blk = {
+                "start": months[-1].isoformat(), "end": anchor.isoformat(),
+                "stored": total, "current": roll["value"],
+                "abs": roll["value"] - total,
+                "pct": (roll["value"] - total) / abs(total) if total else None,
+                "current_yoy_pct": roll.get("pct"),
+            }
+            before = [month_add(anchor, -k) for k in range(12, 24)]
+            if all(m in stored for m in before):
+                prior = sum(stored[m] for m in before)
+                if prior and (prior > 0) == (total > 0):
+                    blk["stored_yoy_pct"] = (total - prior) / abs(prior)
+            out["rolling_12m"] = blk
+    if series is not None:
+        # The anchor's figure is new. The months before it have had time to
+        # be revised, and this is what the source has done to each of them.
+        moves = []
+        for k in range(12, 0, -1):
+            month = month_add(anchor, -k)
+            was = stored.get(month)
+            now = series.by_period.get(month)
+            if not was or now is None or now.months != 1:
+                continue
+            moves.append({"period": month.isoformat(), "stored": was,
+                          "current": now.value,
+                          "pct": (now.value - was) / abs(was)})
+        if len(moves) >= REVISION_RECORD_MIN_MONTHS:
+            pcts = [m["pct"] for m in moves]
+            out["twelve_before"] = {
+                "start": moves[0]["period"], "end": moves[-1]["period"],
+                "months": len(moves),
+                "min_pct": min(pcts), "max_pct": max(pcts),
+                "up": sum(1 for x in pcts if x >= REVISION_SHOWN_MIN),
+                "down": sum(1 for x in pcts if x <= -REVISION_SHOWN_MIN),
+                "by_month": moves,
+            }
+    return out
+
+
+def first_stored_digest(line: Line, anchor: date) -> str | None:
+    """A digest of what Meridian first stored for the 24 months to the
+    anchor: every stored figure the comparison in
+    detail.vintage.first_stored can rest on. Stored months do not normally
+    change, but a late member-state file can add rows to one (history,
+    22 June 2026). In the value signature, so that such a change makes a new
+    version of the finding rather than leaving a stale comparison live."""
+    stored = line.first_stored
+    if not stored:
+        return None
+    rows = []
+    for k in range(23, -1, -1):
+        month = month_add(anchor, -k)
+        if month in stored:
+            rows.append([month.isoformat(), round(stored[month], 2)])
+    blob = json.dumps(rows, separators=(",", ":"))
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _vintage_block(line: Line, anchor: date, pb: dict,
+                   series: "Series | None" = None) -> dict:
+    """What footing the finding's months are on, and whether its comparisons
+    may be shown (see VINTAGE_*).
+
+    `comparisons` is 'ok' or 'withheld'. Withheld means the month's own
+    figure stands, but its rate, records, runs and running totals rest on
+    earlier months that are not on the same footing as the month. No page
+    shows them. They stay in the finding, marked, for audit."""
+    v = dict(line.vintage or {})
+    basis = v.get("basis") or VINTAGE_FIRST_RELEASE
+    if basis == VINTAGE_FIRST_RELEASE:
+        return {
+            "basis": basis, "first_print": True, "comparisons": "ok",
+            "label": "first-release figures",
+            "statement": ("Each month as the source first published it, read from "
+                          "that month's own release. Later revisions by the source "
+                          "are not applied."),
+        }
+    if basis == VINTAGE_FIRST_STORED:
+        if v.get("withhold_comparisons"):
+            return {
+                "basis": basis, "first_print": False, "comparisons": "withheld",
+                "withheld_reason": v.get("why") or "stored_months_have_drifted",
+                "label": "figures as Meridian first stored them",
+                "statement": (
+                    "Each month as Meridian stored it when the month was first "
+                    "read. Eurostat has revised earlier months since ("
+                    + EUROSTAT_DRIFT_MEASURED + "), and its current series has "
+                    "not been read, so the comparisons computed on the stored "
+                    "months are withheld."),
+            }
+        return {
+            "basis": basis, "first_print": False, "comparisons": "ok",
+            "drift": v.get("drift") or "not_measured",
+            "label": "figures as Meridian first stored them",
+            "statement": (
+                "Each month as Meridian stored it when the month was first read; "
+                "the months have not been read again. The source revises earlier "
+                "months, and how far the stored months have drifted from its "
+                "current figures has not been measured."),
+        }
+    covers_to = date.fromisoformat(v["covers_to"])
+    as_of = date.fromisoformat(v["as_of"])
+    out: dict[str, Any] = {
+        k: v.get(k) for k in ("vintage_id", "snapshot_id", "dataset", "source_url",
+                              "content_sha256", "source_updated_at", "fetched_at",
+                              "as_of", "covers_to")
+    }
+    out["basis"] = basis
+    out["first_print"] = False
+    if anchor > covers_to:
+        out.update({
+            "comparisons": "withheld",
+            "withheld_reason": "current_series_does_not_reach_the_month",
+            "label": "the month as first stored",
+            "statement": (
+                f"Eurostat's current series, as published on {_day_words(as_of)}, "
+                f"reaches {fmt_month(covers_to)} and does not yet include "
+                f"{fmt_month(anchor)}. The month's figure is the one Meridian "
+                "stored from Eurostat's monthly file; comparisons are withheld "
+                "until the current series includes the month."),
+        })
+        return out
+    out.update({
+        "comparisons": "ok",
+        "label": f"Eurostat's figures as published on {_day_words(as_of)}",
+        "statement": (
+            f"Eurostat's figures as published on {_day_words(as_of)}, with earlier "
+            "months as Eurostat has revised them: the basis of the growth rates "
+            "in its own release. Read from its Comext data service and kept as a "
+            "dated version; every version read is kept."),
+        "first_stored": _first_stored_block(line, anchor, pb, series),
+    })
+    return out
 
 
 def _build_finding(line: Line, anchor: date, lines_by_key: dict, fx: dict) -> dict | None:
@@ -2683,7 +3124,25 @@ def _build_finding(line: Line, anchor: date, lines_by_key: dict, fx: dict) -> di
             periods |= _evidence_periods(basis)
         obs_ids |= set(line.ids_resolver(periods))
         cited_by_month_range = True
-    notable = [f for f in pb["facts"] if f["notable"]]
+    vint = _vintage_block(line, anchor, pb, line.bases[primary])
+    withheld_comparisons = vint["comparisons"] == "withheld"
+    if line.vintage_rows is not None and not withheld_comparisons:
+        # A series read from the source's data service cites the rows of that
+        # version, in their own table, for the months the finding cites.
+        periods = set()
+        for basis in bases.values():
+            periods |= _evidence_periods(basis)
+        vint["row_ids"] = list(line.vintage_rows(periods))
+        vint["rows_cover"] = ("the anchor month, each comparator month and each "
+                              "fact's evidence months; sums of many months are "
+                              "cited by their month range")
+        # What Meridian first stored, shown beside the current figures, is
+        # drillable too: the observations behind the month and the month a
+        # year earlier go on the finding.
+        for name in ("anchor", "year_earlier"):
+            blk = (vint.get("first_stored") or {}).get(name) or {}
+            obs_ids |= set(blk.get("obs_ids") or ())
+    notable = [] if withheld_comparisons else [f for f in pb["facts"] if f["notable"]]
     trade_12m = _trade_12m_eur(lines_by_key, line, anchor, fx)
     yoy = pb["changes"]["yoy"]
     rate_to_eur = 1.0 if primary == "EUR" else fx.get((primary, anchor))
@@ -2706,27 +3165,59 @@ def _build_finding(line: Line, anchor: date, lines_by_key: dict, fx: dict) -> di
     head = f"{line.subject}, {period_words}: {pb['level']['text']}"
     rate_words = None
     shown = yoy.get("printed_pct") if yoy.get("printed_pct") is not None else yoy.get("pct")
-    if shown is not None:
+    if shown is not None and not withheld_comparisons:
         rate_words = (f"{'up' if shown >= 0 else 'down'} {fmt_pct(shown)} on a year earlier"
                       + (" (printed rate)" if yoy.get("printed_pct") is not None else ""))
         head += f", {rate_words}"
-    title = head + (f"; {notable[0]['text']}" if notable else "")
-    body_lines = [head + "."]
+    if withheld_comparisons:
+        # The title and the opening line carry the month's figure and
+        # nothing else: no rate and no record reaches a list of findings.
+        title = head + " (comparisons withheld)"
+        body_lines = [head + ". " + vint["statement"]]
+    else:
+        title = head + (f"; {notable[0]['text']}" if notable else "")
+        body_lines = [head + "."]
     for ccy in ([primary] + [c for c in sorted(bases) if c != primary]):
         b = bases[ccy]
         body_lines.append("")
-        body_lines.append(f"In {ccy}, as published, {b['level']['text']}:")
+        if withheld_comparisons:
+            body_lines.append(
+                f"Computed, and WITHHELD from every page ({ccy}, "
+                f"{b['level']['text']}):")
+        else:
+            body_lines.append(f"In {ccy}, as published, {b['level']['text']}:")
         if not b["facts"]:
             body_lines.append("  no comparative fact met the storage thresholds.")
         for f in b["facts"]:
             body_lines.append(f"  {'*' if f['notable'] else '-'} {f['text']}")
         body_lines.append(f"  {b['window']['statement']}")
-    body_lines.append("")
-    body_lines.append(
-        "First-release figures: each month is compared as it was stored when "
-        "first published. Later revisions by the source are not applied, so a "
-        "rate computed here can differ from the rate the source prints."
-    )
+    if not withheld_comparisons:
+        body_lines.append("")
+        body_lines.append(vint["statement"])
+        if vint["basis"] != VINTAGE_SOURCE_CURRENT:
+            body_lines.append(
+                "A rate computed here can differ from the rate the source prints."
+            )
+    fs = vint.get("first_stored") or {}
+    for key, what in (("anchor", "the month"), ("year_earlier", "the month a year earlier")):
+        blk = fs.get(key)
+        # At one decimal place: a gap that would print as 0.0% is left out.
+        if blk and blk.get("pct") is not None and abs(blk["pct"]) >= REVISION_SHOWN_MIN:
+            body_lines.append(
+                f"Meridian first stored {what} ({fmt_month(date.fromisoformat(blk['period']))}) "
+                f"as {fmt_money(blk['stored'], primary)}; Eurostat's current figure is "
+                f"{fmt_money(blk['current'], primary)} ({blk['pct'] * 100:+.1f}%)."
+            )
+    before = fs.get("twelve_before")
+    if before:
+        body_lines.append(
+            f"Eurostat's current figures for the {before['months']} months before "
+            f"({fmt_month(date.fromisoformat(before['start']))} to "
+            f"{fmt_month(date.fromisoformat(before['end']))}) against what Meridian "
+            f"first stored for each: {before['min_pct'] * 100:+.1f}% to "
+            f"{before['max_pct'] * 100:+.1f}% ({before['up']} higher, "
+            f"{before['down']} lower)."
+        )
     for note in line.notes or []:
         body_lines.append(note)
     if withheld:
@@ -2758,20 +3249,27 @@ def _build_finding(line: Line, anchor: date, lines_by_key: dict, fx: dict) -> di
             "contribution": contribution,
             "notable_count": len(notable),
             "max_rarity_months": max((f["rarity_months"] for f in notable), default=0),
+            "comparisons": vint["comparisons"],
         },
-        "vintage": {
-            "first_print": True,
-            "statement": "Figures as stored when each month was first published.",
-        },
-        "citation": {
-            "observation_ids_cover": (
-                "the anchor month, each comparator month and each fact's evidence months"
-                + ("; running totals are cited by their month range, because each "
-                   "month is thousands of source rows" if cited_by_month_range else "")
-            ),
-        },
+        "vintage": vint,
+        "citation": (
+            {
+                "observation_ids_cover": (
+                    "the month and the month a year earlier as Meridian first "
+                    "stored them (the comparison under vintage.first_stored). "
+                    "The figures themselves are from Eurostat's current series, "
+                    "whose rows are listed under vintage.row_ids"),
+                "vintage_rows_cover": vint["rows_cover"],
+            } if vint.get("row_ids") is not None else {
+                "observation_ids_cover": (
+                    "the anchor month, each comparator month and each fact's evidence months"
+                    + ("; running totals are cited by their month range, because each "
+                       "month is thousands of source rows" if cited_by_month_range else "")
+                ),
+            }
+        ),
         "notes": list(line.notes or []),
-        "caveat_codes": _caveat_codes(line, bases),
+        "caveat_codes": _caveat_codes(line, bases, vint),
     }
     value_fields = {
         "method": METHOD,
@@ -2782,8 +3280,20 @@ def _build_finding(line: Line, anchor: date, lines_by_key: dict, fx: dict) -> di
         "yoy_pct": round(yoy["pct"], 6) if yoy.get("pct") is not None else None,
         "printed_yoy_pct": yoy.get("printed_pct"),
         "facts_digest": facts_digest(bases),
+        # Every figure the facts rest on, so a revised earlier month makes a
+        # new version even where no claim changes (see inputs_digest).
+        "inputs_digest": inputs_digest(
+            {ccy: line.bases[ccy] for ccy in bases}, anchor),
         "floor_met": detail["promotion"]["floor_met"],
+        # A finding moves from 'withheld' to 'ok' when the current series
+        # arrives; that is a new version even where no number changed.
+        "vintage_basis": vint["basis"],
+        "comparisons": vint["comparisons"],
     }
+    if vint.get("first_stored"):
+        # The stored figures shown beside the current ones (see
+        # first_stored_digest). Absent for a line with no such comparison.
+        value_fields["first_stored_digest"] = first_stored_digest(line, anchor)
     return {
         "natural_key": (line.key, anchor.strftime("%Y-%m")),
         "value_fields": value_fields,
@@ -2797,9 +3307,15 @@ def _build_finding(line: Line, anchor: date, lines_by_key: dict, fx: dict) -> di
     }
 
 
-def load_lines() -> tuple[list[Line], dict]:
-    gacc, inventory = load_gacc_lines()
-    return gacc + load_europe_lines(), inventory
+def load_lines(families: tuple | None = None) -> tuple[list[Line], dict]:
+    """Every line, or only the families asked for (a family that is not
+    wanted is not read at all: HMRC's months are thousands of rows each)."""
+    want = set(families) if families else {"gacc", "eurostat", "hmrc"}
+    gacc, inventory = load_gacc_lines() if "gacc" in want else ([], {})
+    reporters = tuple(r for r, fam in (("eu27", "eurostat"), ("uk", "hmrc"))
+                      if fam in want)
+    europe = load_europe_lines(reporters) if reporters else []
+    return gacc + europe, inventory
 
 
 def detect_comparative_facts(
@@ -2832,7 +3348,7 @@ def detect_comparative_facts(
         "emitted": 0, "inserted_new": 0, "confirmed_existing": 0, "superseded": 0,
         "lines": 0, "skipped_no_basis": 0, "withheld_crosscheck": 0,
     }
-    lines, inventory = load_lines()
+    lines, inventory = load_lines(families)
     if families:
         lines = [l for l in lines if l.family in families]
     counts["lines"] = len(lines)
@@ -3011,6 +3527,8 @@ def qualifies_as_unusual(detail: dict) -> bool:
     a run of at least NOTABLE_BREAK_AFTER."""
     promo = detail.get("promotion") or {}
     if promo.get("fixed_place") or promo.get("entrepot") or not promo.get("floor_met"):
+        return False
+    if promo.get("comparisons") == "withheld":
         return False
     series = detail.get("series") or {}
     if series.get("flow") == "balance":

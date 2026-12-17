@@ -785,6 +785,129 @@ def ensure_world_aggregates_current() -> dict[str, Any]:
     return out
 
 
+def ensure_eurostat_current_totals(*, force: bool = False) -> dict[str, Any]:
+    """Read Eurostat's current headline series for EU-27 trade with China
+    when a read is due, and keep it as a new version if it differs from every
+    version held (eurostat_current.py).
+
+    Runs at the head of every `--periodic-run` and of the poller's export
+    cycle, before the analysers. It exists because Meridian reads each
+    Eurostat month once and Eurostat goes on revising: measured on 16
+    December 2026, a year-on-year rate from the stored months gave EU-27
+    imports from China up 19.2% for October 2026 where Eurostat's release
+    printed 14.8%. The EU-27 headline lines are therefore computed on the
+    series as Eurostat currently publishes it, and this keeps that series
+    current.
+
+    Cheap and polite: one small request (totals only), at most once in 20
+    hours while the version held reaches the latest ingested month, and at
+    most once in 30 minutes while it does not (eurostat_current.due).
+    Best-effort: a failed read is logged as a failed scrape_run and
+    returned, never raised; the lines then keep the last version read, or
+    give the month's figures without comparisons if none was.
+    `force=True` reads now whatever the schedule says.
+
+    Returns {'status': 'not_due' | 'no_tables' | 'stored' | 'unchanged' |
+    'failed', 'reason': ..., ...}."""
+    import eurostat_current
+
+    latest = _latest_release_period("eurostat")
+    with db.transaction() as conn, conn.cursor() as cur:
+        if not eurostat_current.tables_present(cur):
+            log.warning(
+                "Eurostat current totals: tables missing; apply %s. The "
+                "EU-27 headline lines give the month's figures without "
+                "comparisons until it is applied.", eurostat_current.MIGRATION)
+            return {"status": "no_tables", "migration": eurostat_current.MIGRATION,
+                    "reason": "tables missing"}
+        is_due, why = eurostat_current.due(cur, latest)
+    if not is_due and not force:
+        return {"status": "not_due", "reason": why}
+    out = eurostat_current.fetch_and_store()
+    out["reason"] = "forced" if (force and not is_due) else why
+    return out
+
+
+def eurostat_current_totals(*, dry_run: bool = False, force: bool = False,
+                            out_dir: str | None = None) -> str:
+    """`--eurostat-current-totals`: read Eurostat's current series now, say
+    what it holds, how it differs from the version before and from the
+    months as Meridian first stored them, then refresh the EU-27 headline
+    lines. Returns the report as text.
+
+    `dry_run`: read and compare only. Nothing is written: no snapshot, no
+    version, no run row, no finding. It needs no migration, so it is also
+    the way to look at the series before the tables exist."""
+    import eurostat_current
+
+    lines: list[str] = []
+    if dry_run:
+        parsed, sha = eurostat_current.fetch_and_parse()
+        lines.append(
+            f"Eurostat current totals (dry run, nothing written): "
+            f"{parsed.first_period:%Y-%m} to {parsed.last_period:%Y-%m}, "
+            f"{len(parsed.cells)} values, Eurostat's update stamp "
+            f"{eurostat_current.stamp_words(parsed.source_updated_at)}, "
+            f"sha256 {sha[:12]}.")
+        if parsed.empty_periods:
+            lines.append(
+                "  Months listed with no value yet: "
+                + ", ".join(f"{m:%Y-%m}" for m in parsed.empty_periods))
+        lines += eurostat_current.drift_report(eurostat_current.china_series(parsed))
+        return "\n".join(lines)
+
+    got = ensure_eurostat_current_totals(force=True)
+    status = got["status"]
+    if status == "no_tables":
+        return (f"Eurostat current totals: not read — the tables are missing. "
+                f"Apply {got['migration']} and run this again "
+                "(--dry-run reads and compares without them).")
+    if status == "failed":
+        lines.append(f"Eurostat current totals: read FAILED — "
+                     f"{got.get('error', 'no detail')}")
+    elif status == "unchanged":
+        lines.append("Eurostat current totals: the response is identical to "
+                     f"version {got['vintage_id']}, already held. Nothing added.")
+    else:
+        lines.append(f"Eurostat current totals: new version {got['vintage_id']} "
+                     f"stored ({got['rows']} values).")
+    with db.transaction() as conn, conn.cursor() as cur:
+        meta = eurostat_current.latest_vintage(cur)
+        if meta is not None:
+            lines += eurostat_current.describe_vintage(cur, meta.id)
+            current = eurostat_current.china_series_of(cur, meta.id)
+    if meta is None:
+        lines.append("No version is held, so the EU-27 headline lines give the "
+                     "month's figures without comparisons.")
+        return "\n".join(lines)
+    lines += eurostat_current.drift_report(current)
+    with _source_lock("periodic", wait=True):
+        refresh = periodic.refresh_europe_comparisons(force=force, out_dir=out_dir)
+    lines.append(refresh.summary())
+    held = periodic.europe_comparisons_warning(_latest_release_period("eurostat"))
+    if held:
+        lines.append(f"WARNING: {held}")
+    return "\n".join(lines)
+
+
+def _eurostat_current_step(where: str) -> str | None:
+    """The guarded call both export cycles make. Returns a line for the run
+    report when the read failed (a human should know the lines may be
+    resting on an old version), else None."""
+    try:
+        got = ensure_eurostat_current_totals()
+    except Exception as exc:
+        log.exception("Eurostat current totals refresh failed (continuing)")
+        return f"Eurostat current series: read FAILED — {exc}"
+    if got["status"] in ("stored", "unchanged"):
+        log.info("Eurostat current totals (%s): %s", where, got)
+    if got["status"] == "failed":
+        return ("Eurostat current series: read FAILED — "
+                f"{got.get('error', 'no detail')}. The EU-27 lines keep the "
+                "last version read.")
+    return None
+
+
 def scrape_hmrc(
     period: date,
     country_ids: tuple[int, ...] | None = None,
@@ -1365,9 +1488,15 @@ def _poll_periodic_cycle(skip_llm: bool) -> str:
                 log.info("World-aggregates refresh (from poll): %s", wa)
         except Exception:
             log.exception("World-aggregates refresh failed (continuing)")
+        # Eurostat's current series, so the new month's EU-27 lines are
+        # computed against it. On a release morning the data service often
+        # does not carry the new month yet: the lines then give the month's
+        # figures without comparisons (run_periodic's summary says so), and
+        # the Routine's next --periodic-run asks again and refreshes them.
+        failed = _eurostat_current_step("from poll")
         result = periodic.run_periodic(force=False, skip_llm=skip_llm)
     log.info("periodic-run (from poll): %s", result.reason)
-    return result.summary()
+    return "\n".join(x for x in (result.summary(), failed) if x)
 
 
 def source_poll(sources: list[str] | tuple[str, ...] | None = None,
@@ -1498,6 +1627,21 @@ def main() -> None:
                         "tracked by active hs_groups (or pass --hs-prefix to "
                         "override). Populates eurostat_world_aggregates — the "
                         "denominator for the partner_share analyser.")
+    p.add_argument(
+        "--eurostat-current-totals", action="store_true",
+        help=(
+            "Read Eurostat's CURRENT monthly series for EU-27 trade with "
+            "China, Hong Kong and Macao (all goods, from January 2019) in "
+            "one small request, keep it as a new version if it differs from "
+            "every version held, print what changed and how far the series "
+            "sits from the months as first stored, then recompute the "
+            "EU-27 headline lines and rebuild the portal snapshot if any "
+            "changed. Append-only and idempotent. --periodic-run does this "
+            "by itself when a read is due; use this to read now. With "
+            "--dry-run: read and compare only, write nothing. With --force: "
+            "recompute and rebuild even if nothing changed."
+        ),
+    )
     p.add_argument("--hmrc-period", type=_parse_period, metavar="YYYY-MM",
                    help="Fetch one HMRC OTS slice for the given period (UK trade with "
                         "non-EU partners CN+HK+MO by default; pre-requires GBP/EUR FX "
@@ -2230,9 +2374,17 @@ def main() -> None:
                 log.info("World-aggregates refresh: %s", wa)
         except Exception:
             log.exception("World-aggregates refresh failed (continuing)")
+        # Read Eurostat's current series if a read is due, before the
+        # analysers: the EU-27 headline lines are computed on it. Guarded
+        # the same way.
+        europe_lines: list[str] = []
+        fetch_failed = _eurostat_current_step("periodic-run")
+        if fetch_failed:
+            europe_lines.append(fetch_failed)
         # Serialised with the fast poller's cycle (see SOURCE_LOCK_KEYS): if
         # the poller is mid-cycle for a just-landed Eurostat month, wait for
         # it and then no-op on the already-published period.
+        europe_refresh = None
         with _source_lock("periodic", wait=True):
             result = periodic.run_periodic(
                 force=args.force,
@@ -2242,6 +2394,21 @@ def main() -> None:
                 skip_llm=args.skip_llm,
                 generate_takes=args.portal_takes,
             )
+            if not result.action_taken:
+                # Nothing new for the main cycle, which would have recomputed
+                # every line. The EU-27 lines may still need it: a version of
+                # Eurostat's series read since they were computed (the month
+                # arriving in the data service after the monthly file, or a
+                # revision). Findings only here; the snapshot waits until the
+                # GACC track has run, so one run builds at most one.
+                try:
+                    europe_refresh = periodic.refresh_europe_comparisons(
+                        out_dir=args.export_dir, rebuild=False)
+                    log.info("eurostat-current refresh: %s", europe_refresh.reason)
+                except Exception as exc:
+                    log.exception("Eurostat current-series refresh failed (continuing)")
+                    europe_lines.append(
+                        f"Eurostat current series: refresh FAILED — {exc}")
         log.info("periodic-run: %s", result.reason)
         # The GACC track piggybacks on the same daily invocation so the
         # Routine needs no new step: a fresh GACC period (or the
@@ -2251,6 +2418,7 @@ def main() -> None:
         # (track='gacc') for --periodic-history. Deliberately NOT forced by
         # --force: forcing a main rerun shouldn't churn the GACC page
         # (use --gacc-update-run --force for that).
+        gacc_result = None
         try:
             gacc_result = periodic.run_gacc_update(
                 force=False, out_dir=args.export_dir,
@@ -2262,10 +2430,40 @@ def main() -> None:
                 f"GACC update: cycle FAILED — {exc} "
                 "(see `python scrape.py --periodic-history`)"
             )
+        if europe_refresh is not None and europe_refresh.needs_snapshot:
+            if gacc_result is not None and gacc_result.portal_dir:
+                # The GACC track rebuilt the whole one-blob snapshot after
+                # the EU-27 findings changed, so it already holds them.
+                europe_refresh.needs_snapshot = False
+                europe_refresh.snapshot_covered_by = gacc_result.bundle_dir
+            else:
+                try:
+                    europe_refresh = periodic.snapshot_europe_refresh(
+                        europe_refresh, out_dir=args.export_dir)
+                except Exception:
+                    log.exception("Snapshot after the Eurostat refresh failed")
+                    europe_refresh.snapshot_attempted = True
+        if europe_refresh is not None and europe_refresh.action_taken:
+            europe_lines.append(europe_refresh.summary())
+        if not result.action_taken:
+            # run_periodic carries this warning itself when it writes an
+            # export; on a no-op it prints no warnings, and the state can
+            # last from a release morning until Eurostat's data service
+            # catches up.
+            try:
+                held = periodic.europe_comparisons_warning(
+                    _latest_release_period("eurostat"))
+            except Exception:
+                log.exception("EU-27 comparisons check failed")
+                held = None
+            if held:
+                europe_lines.append(f"WARNING: {held}")
         # Human-readable per-run report for the scheduling layer (the
         # Routine agent) to surface — and, when a briefing was generated,
         # the exact manual `--upload-to-drive` command (we don't auto-publish).
         print(result.summary())
+        for line in europe_lines:
+            print(line)
         print(gacc_summary)
         # Then the findings path on its own final line, so a brittle wrapper
         # can still capture it (empty string on a no-op).
@@ -2522,6 +2720,11 @@ def main() -> None:
         scrape_eurostat(args.eurostat_period, partners=partners,
                         hs_prefixes=hs_prefixes, reporters=reporters,
                         dry_run=args.dry_run)
+        return
+
+    if args.eurostat_current_totals:
+        print(eurostat_current_totals(dry_run=args.dry_run, force=args.force,
+                                      out_dir=args.export_dir))
         return
 
     if args.eurostat_world_aggregates_period:

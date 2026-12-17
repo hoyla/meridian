@@ -755,6 +755,14 @@ def _run_periodic_cycle(
     if w:
         log.warning("periodic-run: %s", w)
         warnings.append(w)
+    try:
+        w = europe_comparisons_warning(latest_data)
+    except Exception:  # same: a failed check must not sink a written export
+        log.exception("periodic-run: EU-27 comparisons check failed")
+        w = None
+    if w:
+        log.warning("periodic-run: %s", w)
+        warnings.append(w)
 
     result = PeriodicRunResult(
         action_taken=True,
@@ -771,6 +779,226 @@ def _run_periodic_cycle(
     )
     _persist_log(result)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Eurostat's current series: refresh the EU-27 headline lines
+# ---------------------------------------------------------------------------
+# The main cycle fires once per Eurostat month, the moment the monthly file
+# is ingested. Eurostat's data service can carry that month a little later
+# (on 16 December 2026 the file was ingested at 09:34 UK time and the data
+# service's update stamp read 11:00 CET, 10:00 UK time), and it goes on
+# revising earlier months after that. So the EU-27 headline lines, which
+# rest on Eurostat's current series (eurostat_current.py), can need
+# recomputing when nothing else on the page has moved. This is the quiet
+# refresh for that case, modelled on the GACC track's second-release
+# refresh: re-run one analyser family and rebuild the portal snapshot. It
+# records no brief_runs row and does not advance the subscriber cycle.
+
+
+@dataclasses.dataclass
+class EuropeRefreshResult:
+    """Return value of refresh_europe_comparisons()."""
+
+    action_taken: bool
+    """True when the EU-27 findings changed (a new version of at least one)."""
+
+    reason: str
+    data_period: date | None = None
+    analyser_counts: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    needs_snapshot: bool = False
+    """True when findings changed for a month the main track has already
+    published and no snapshot holding them has been built yet: the snapshot
+    on the portal still shows the old lines."""
+
+    bundle_dir: str | None = None
+    portal_dir: str | None = None
+    snapshot_attempted: bool = False
+
+    snapshot_covered_by: str | None = None
+    """The bundle of another step of the same run (the GACC track's) that was
+    built after these findings changed and so already holds them."""
+
+    def summary(self) -> str:
+        if not self.action_taken:
+            return f"Eurostat current series: no refresh — {self.reason}"
+        lines = [f"Eurostat current series: EU-27 headline lines recomputed "
+                 f"for {self.data_period} — {self.reason}"]
+        if self.portal_dir:
+            lines.append(f"  Portal snapshot: {self.portal_dir}")
+            lines.append("  To publish it, run:")
+            lines.append(f"    python scrape.py --upload-to-portal {self.bundle_dir}")
+        elif self.snapshot_covered_by:
+            lines.append("  The GACC update's snapshot from this run holds the "
+                         f"recomputed lines: {self.snapshot_covered_by}")
+        elif self.snapshot_attempted:
+            lines.append("  Portal snapshot FAILED — see logs. Rebuild it with "
+                         "`python scrape.py --portal-snapshot`.")
+        elif self.needs_snapshot:
+            lines.append("  No portal snapshot built yet. Build one with "
+                         "`python scrape.py --portal-snapshot`.")
+        return "\n".join(lines)
+
+
+def _europe_facts_state(latest_data: date) -> tuple[Any, Any]:
+    """(the latest version held of Eurostat's current series or None, when
+    the live EU-27 comparative-facts findings for `latest_data` were last
+    computed or None)."""
+    import db
+    import eurostat_current
+    with db.transaction() as conn, conn.cursor() as cur:
+        meta = eurostat_current.latest_vintage(cur)
+        cur.execute(
+            """
+            SELECT max(last_confirmed_at)
+              FROM findings
+             WHERE superseded_at IS NULL
+               AND subkind = %s
+               AND detail->'series'->>'family' = 'eurostat'
+               AND detail->'windows'->>'anchor_period' = %s
+            """,
+            (comparative_facts.SUBKIND, latest_data.isoformat()),
+        )
+        row = cur.fetchone()
+    return meta, (row[0] if row else None)
+
+
+def europe_comparisons_warning(latest_data: date | None) -> str | None:
+    """A one-line warning when the Full briefing's EU-27 lines are giving the
+    month's figures WITHOUT comparisons, else None.
+
+    That is the safe state, not a fault in the page: a year-on-year rate
+    needs both months on one footing, and the stored months have drifted
+    from Eurostat's revised figures by several per cent
+    (comparative_facts.EUROSTAT_DRIFT_MEASURED). But a human should know
+    before publishing that the lines are thinner than usual, and why. The
+    three causes: the tables are not there (migration not applied), no
+    version of Eurostat's current series has been read (the fetch is
+    failing), or the version held stops short of the month just ingested
+    (usual on a release morning: the monthly file lands before the data
+    service is updated)."""
+    if latest_data is None:
+        return None
+    import db
+    import eurostat_current
+    with db.transaction() as conn, conn.cursor() as cur:
+        if not eurostat_current.tables_present(cur):
+            return (
+                "EU-27 comparisons are HELD BACK — the tables for Eurostat's "
+                f"current series are missing. Apply {eurostat_current.MIGRATION}, "
+                "then run: python scrape.py --eurostat-current-totals"
+            )
+        meta = eurostat_current.latest_vintage(cur)
+    if meta is None:
+        return (
+            "EU-27 comparisons are HELD BACK — Eurostat's current series has "
+            "not been read. The Full briefing gives the month's EU-27 figures "
+            "without rates, records or running totals. Run: python scrape.py "
+            "--eurostat-current-totals"
+        )
+    if meta.last_period < latest_data:
+        return (
+            f"EU-27 comparisons for {latest_data:%Y-%m} are HELD BACK — "
+            f"Eurostat's current series, as read at "
+            f"{meta.fetched_at.astimezone():%Y-%m-%d %H:%M %Z}, "
+            f"reaches {meta.last_period:%Y-%m}. The Full briefing gives the "
+            "month's EU-27 figures without rates, records or running totals "
+            "until the series includes the month; each --periodic-run asks "
+            "again and rebuilds the snapshot when it does."
+        )
+    return None
+
+
+def refresh_europe_comparisons(
+    *, force: bool = False, out_dir: str | None = None, rebuild: bool = True,
+) -> EuropeRefreshResult:
+    """Recompute the EU-27 comparative facts when a version of Eurostat's
+    current series has been read since they were last computed, and rebuild
+    the portal snapshot if any of them changed.
+
+    Idempotent: the test is the latest version's fetch time against the live
+    findings' last confirmation, so a second call after a refresh is a no-op
+    costing two queries. A re-read that changes no figure the findings rest
+    on confirms them and rebuilds nothing. `force=True` recomputes and
+    rebuilds regardless.
+
+    The snapshot is rebuilt only when the main track has already published
+    this Eurostat month; before that, the cycle about to run builds it.
+    `rebuild=False` recomputes the findings and leaves the snapshot to the
+    caller (result.needs_snapshot says whether one is owed): --periodic-run
+    uses it so that a run which also rebuilds the snapshot on the GACC track
+    builds one snapshot, not two. Finish with snapshot_europe_refresh()."""
+    latest_data = briefing_pack.latest_eurostat_period()
+    if latest_data is None:
+        return EuropeRefreshResult(False, "no Eurostat data ingested yet")
+    meta, last_computed = _europe_facts_state(latest_data)
+    if meta is None:
+        return EuropeRefreshResult(
+            False, "no version of Eurostat's current series is held "
+                   "(comparisons stay held back)", data_period=latest_data)
+    if not force and last_computed is not None and last_computed >= meta.fetched_at:
+        return EuropeRefreshResult(
+            False, f"the EU-27 lines already rest on the latest version held "
+                   f"(version {meta.id})", data_period=latest_data)
+
+    counts = _run_analyser_logged(
+        "comparative_facts_eurostat", comparative_facts.SUBKIND,
+        comparative_facts.detect_comparative_facts,
+        families=("eurostat",),
+    )
+    changed = int(counts.get("inserted_new", 0)) + int(counts.get("superseded", 0))
+    reaches = (f"version {meta.id} of Eurostat's series, published "
+               f"{meta.as_of_date():%Y-%m-%d}, reaches {meta.last_period:%Y-%m}")
+    if not changed and not force:
+        return EuropeRefreshResult(
+            False, f"{reaches}; no figure the EU-27 lines rest on changed",
+            data_period=latest_data, analyser_counts=counts)
+
+    published = briefing_pack.latest_recorded_data_period(trigger="periodic_run")
+    if published is None or published < latest_data:
+        return EuropeRefreshResult(
+            True, f"{reaches}; {changed} finding(s) updated. No snapshot "
+                  f"rebuilt: this month's first export is still to come",
+            data_period=latest_data, analyser_counts=counts)
+
+    held_back = "" if meta.last_period >= latest_data else (
+        f" Comparisons for {latest_data:%Y-%m} stay held back until the "
+        "series includes it.")
+    result = EuropeRefreshResult(
+        True, f"{reaches}; {changed} finding(s) updated.{held_back}",
+        data_period=latest_data, analyser_counts=counts, needs_snapshot=True)
+    return snapshot_europe_refresh(result, out_dir=out_dir) if rebuild else result
+
+
+def snapshot_europe_refresh(
+    result: EuropeRefreshResult, *, out_dir: str | None = None,
+) -> EuropeRefreshResult:
+    """Build the portal snapshot a refresh owes (result.needs_snapshot) and
+    return the result with its paths filled in. A no-op for a result that
+    owes none. Best-effort, as every snapshot step is: a failure is reported
+    in the summary and the findings stay updated."""
+    if not result.needs_snapshot or result.data_period is None:
+        return result
+    import os
+    from datetime import datetime as _dt
+    from pathlib import Path as _Path
+    bundle_dir = str(
+        _Path(out_dir or "exports") / f"{_dt.now():%Y-%m-%d-%H%M}-eurostat-current"
+    )
+    bucket = os.environ.get("PORTAL_BUCKET")
+    # No LLM spend: the takes on both tabs are carried forward (the data
+    # they describe has not moved).
+    portal_dir = write_portal_snapshot(
+        bundle_dir, result.data_period,
+        generate_takes=False, generate_gacc_takes=False,
+        write_workbook=True, reuse_takes=bool(bucket), portal_bucket=bucket,
+        publishing=False,
+    )
+    return dataclasses.replace(
+        result, needs_snapshot=portal_dir is None,
+        bundle_dir=bundle_dir if portal_dir else None, portal_dir=portal_dir,
+        snapshot_attempted=True)
 
 
 # ---------------------------------------------------------------------------

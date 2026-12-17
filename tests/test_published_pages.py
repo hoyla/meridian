@@ -6,9 +6,12 @@ before any comparative_facts finding exists (the GACC page must keep its
 previous form) and after (it leads with the published figures). The tests
 read the built artefacts; none of them writes.
 
-World totals for November 2026 are GACC's real figures and the EU-27 series
-is Eurostat's as first stored (tests/fixtures/eu27_cn_only_monthly_2019_2026
-.json). Partner lines and the UK series are synthetic.
+World totals for November 2026 are GACC's real figures. The EU-27 months
+are Eurostat's as Meridian first stored them, and the version of Eurostat's
+current series stored half way through is the real one of 16 December 2026
+(tests/fixtures/eurostat_current_totals.PROVENANCE.md), so the Full briefing
+is built in both states: comparisons held back, then Eurostat's own rates.
+Partner lines and the UK series are synthetic.
 """
 
 from __future__ import annotations
@@ -23,7 +26,9 @@ import psycopg2.extras
 import pytest
 
 import anomalies
+from tests import comext_fixture as cx
 import comparative_facts as cf
+import eurostat_current
 import lookups
 import release_brief
 import report_builder
@@ -177,6 +182,24 @@ def built(test_db_url):
         out["facts_counts"] = cf.detect_comparative_facts()
         out["gacc"] = report_builder.build_report(source_trigger="gacc", data_period=NOV)
         out["gacc_html"] = render_html(out["gacc"])
+        # No version of Eurostat's current series is held yet: the Full
+        # briefing gives the month's EU-27 figures and holds comparisons back.
+        out["eurostat_held_back"] = report_builder.build_report(
+            source_trigger="eurostat", data_period=OCT)
+        out["eurostat_held_back_html"] = render_html(out["eurostat_held_back"])
+
+        # 4. Eurostat's current series is read (the real figures of 16
+        # December 2026, with Hong Kong as stored) and the EU-27 lines are
+        # recomputed on it: the page now carries Eurostat's own rates.
+        series = cx.china(cx.current_rows())
+        series[("HK", "import")] = {m: 1.0e9 for m in series[("CN", "import")]}
+        series[("HK", "export")] = {m: 2.5e9 for m in series[("CN", "export")]}
+        stored = eurostat_current.store(
+            eurostat_current.series_url(),
+            cx.response(series, listed_to=date(2026, 12, 1)))
+        assert stored["status"] == "stored", stored
+        out["vintage"] = stored
+        out["refresh_counts"] = cf.detect_comparative_facts(families=("eurostat",))
         out["eurostat"] = report_builder.build_report(source_trigger="eurostat",
                                                       data_period=OCT)
         out["eurostat_html"] = render_html(out["eurostat"])
@@ -461,9 +484,10 @@ def test_the_full_briefing_opens_with_the_month_for_china_alone(built):
     keys = [ln["key"] for ln in report.brief["lines"]]
     assert keys[:3] == ["total", "balance", "uk"] and keys[-1] == "next"
     total = report.brief["lines"][0]["text"]
-    # Eurostat's real first print, China alone: the Hong Kong rows are not in it.
+    # Eurostat's real figures, China alone (the Hong Kong rows are not in
+    # it), and the rate Eurostat's own release prints.
     assert total.startswith("EU-27 imports from China were €58.5bn in October 2026, "
-                            "up 19.2% on a year earlier")
+                            "up 14.8% on a year earlier after 12.1% in September")
     assert report.preview["source"] == "Eurostat"
     assert [b["source"] for b in report.preview["more"]] == ["HMRC"]
     h = built["eurostat_html"]
@@ -475,6 +499,140 @@ def test_the_full_briefing_opens_with_the_month_for_china_alone(built):
     anchors = re.findall(r'<details class="prov" id="(prov-b-\d+)"', panel)
     assert anchors and len(anchors) == len(set(anchors))
     assert set(re.findall(r'class="prov-ref" href="#(prov-b-\d+)"', panel)) <= set(anchors)
+
+
+def test_until_eurostats_series_is_read_the_briefing_gives_the_month_and_says_why(built):
+    """The safe state, built end to end: stored months only, so no rate,
+    record, run or running total for the EU-27 reaches the page."""
+    report = built["eurostat_held_back"]
+    total, balance = (ln["text"] for ln in report.brief["lines"][:2])
+    assert total == ("EU-27 imports from China were €58.5bn in October 2026. "
+                     "Exports to China were €16.3bn.")
+    assert balance == ("The EU-27's goods trade deficit with China was €42.2bn in "
+                       "October 2026, or €1.36bn a day.")
+    assert report.brief["lines"][0]["basis"].endswith(
+        "The month's figure only: Eurostat's current series has not been read.")
+    (note,) = report.brief["notes"]
+    assert note["label"] == "Comparisons held back"
+    assert note["text"].endswith("Take year-on-year rates from Eurostat's release.")
+    # No threshold for the EU-27 either: a threshold is a comparison.
+    assert report.preview["lines"] == [] and report.preview["note"].startswith(
+        "No thresholds are listed for these lines")
+    assert "To watch" not in report.brief["lines"][-1]["text"]
+    assert report.brief["lines"][-1]["basis"] == (
+        "Dates only. Any thresholds are listed under Before the next release.")
+    # The UK lines are untouched: their comparisons are shown, with their caveat.
+    uk = next(ln for ln in report.brief["lines"] if ln["key"] == "uk")
+    assert "on a year earlier" in uk["text"]
+    assert [b["source"] for b in report.preview["more"]] == ["HMRC"]
+    assert report.preview["more"][0]["lines"]
+    panel = _panel(built["eurostat_held_back_html"], "tab-briefing")
+    assert "Comparisons held back" in panel
+    # The rate the stored months give is nowhere on the tab, drawers included.
+    assert "19.2%" not in panel and "14.8%" not in panel
+    assert "the highest monthly figure in data held since September 2022" not in panel
+
+
+def test_a_held_back_lines_drawer_names_the_months_source_and_nothing_it_does_not_show(built):
+    report = built["eurostat_held_back"]
+    fid = report.brief["lines"][0]["finding_ids"][0]
+    payload = report.provenance_payloads[str(fid)]
+    assert payload["title"] == ("EU-27 imports from China, October 2026: €58.5bn "
+                                "(comparisons withheld)")
+    (source,) = payload["sources"]
+    assert source["period"] == "2026-10-01" and source["source"] == "Eurostat"
+    assert source["coverage"] == "the month's figure"
+    assert payload["arithmetic"][0] == "In euros, as published: €58.5bn in October 2026."
+    assert payload["arithmetic"][-1].startswith("What was computed and withheld rests on ")
+    assert payload["arithmetic"][-1].endswith(
+        "Their rows are cited on the finding and listed by the query below.")
+    assert [c["code"] for c in payload["caveats"]] == ["first_stored", "comparisons_withheld"]
+    assert all(c["gloss"] for c in payload["caveats"])
+    assert "FROM observations o" in payload["replay_sql"]
+    assert "eurostat_series_vintage_rows" not in payload["replay_sql"]
+
+
+def test_reading_eurostats_series_replaces_the_held_back_lines_with_its_own_rates(built):
+    # Twelve findings move (six lines at September and October); every
+    # earlier version is kept.
+    counts = built["refresh_counts"]
+    assert (counts["superseded"], counts["inserted_new"]) == (12, 0)
+    report = built["eurostat"]
+    total, balance = (ln["text"] for ln in report.brief["lines"][:2])
+    # Eurostat's release of 16 December 2026, China row: imports +14.8%,
+    # exports -2.7%; the deficit €42.2bn against €34.2bn a year earlier.
+    assert "Exports to China were €16.3bn, down 2.7% on a year earlier" in total
+    assert "imports were €627.6bn, up 9.8% on the 12 months before" in total
+    assert balance.startswith("The EU-27's goods trade deficit with China was €42.2bn in "
+                              "October 2026, or €1.36bn a day, up 23.5% on a year earlier")
+    assert "92% of the full-year record deficit of €397.8bn in 2022" in balance
+    assert report.brief["lines"][0]["basis"].startswith(
+        "Eurostat, EU-27, trade with China alone (no Hong Kong or Macao), in euros: "
+        "Eurostat's figures as published on 16 December 2026")
+    assert "To watch, for the EU-27's goods trade balance with China" in (
+        report.brief["lines"][-1]["text"])
+    # Under the lines: the month is a first figure set against revised ones,
+    # with what Eurostat has done to the twelve months before it, drillable
+    # to the two findings that hold the month-by-month figures.
+    first, note = report.brief["notes"]
+    assert first["label"] == "First figure"
+    assert ("Eurostat's current import figures stand 0.6% to 6.0% above what "
+            "Meridian stored when it first read each month; its export figures "
+            "stand between 0.3% below and 1.5% above. If October 2026's imports "
+            "are raised in the same way, the rise on a year earlier will come out "
+            "larger than 14.8%.") in first["text"]
+    assert len(first["finding_ids"]) == 2
+    assert set(map(str, first["finding_ids"])) <= set(report.provenance_payloads)
+    drawer = report.provenance_payloads[str(first["finding_ids"][0])]
+    assert any("May 2026 +6.0%" in line and "September 2026 +0.6%" in line
+               for line in drawer["arithmetic"])
+    # The cards below still sum the stored months, and the page says so, with
+    # both totals (the wider partner set the cards use).
+    assert note["label"] == "The 12-month cards"
+    assert "imports €621.0bn on the stored months and €639.6bn on Eurostat's current " \
+           "figures (3.0% more)" in note["text"]
+    assert set(map(str, note["finding_ids"])) <= set(report.provenance_payloads)
+    panel = _panel(built["eurostat_html"], "tab-briefing")
+    assert "Comparisons held back" not in panel and "comparisons withheld" not in panel
+    assert "First figure" in panel
+    assert "the rise on a year earlier will come out larger than 14.8%" in panel
+    # The stored months' rate appears only as the thing not to say and in
+    # the drawer that shows the arithmetic behind that advice.
+    assert panel.count("19.2%") == 3
+    assert "Do not say</span> Up 19.2%." in panel
+    assert "would be +19.2%. That is not the rate Eurostat&#x27;s release gives" in panel
+
+
+def test_a_line_on_eurostats_series_cites_the_request_the_version_and_the_stored_months(built):
+    report = built["eurostat"]
+    fid = report.brief["lines"][0]["finding_ids"][0]
+    payload = report.provenance_payloads[str(fid)]
+    first, *stored = payload["sources"]
+    assert first["url"] == eurostat_current.series_url()
+    assert first["label"].endswith("as published on 16 December 2026")
+    assert [s["period"] for s in stored] == ["2025-10-01", "2026-10-01"]
+    assert {s["coverage"] for s in stored} == {
+        "the month as Meridian first stored it, for comparison"}
+    version = built["vintage"]["vintage_id"]
+    assert any(line.startswith(f"Version {version} of the series held "
+                               "(eurostat_series_vintages): Eurostat's update stamp "
+                               "2026-12-16 11:00 CET, read ")
+               for line in payload["arithmetic"])
+    assert [c["code"] for c in payload["caveats"]] == ["eurostat_current_series"]
+    series_sql, stored_sql = payload["replay_sql"].split("\n\n")
+    assert f"WHERE r.vintage_id = {version}" in series_sql
+    assert "FROM observations o" in stored_sql
+    # The queries run, and return the figures on the page.
+    conn = psycopg2.connect(built["db_url"])
+    try:
+        with conn.cursor() as cur:
+            cur.execute(series_sql.rstrip(";"))
+            rows = cur.fetchall()
+            assert len(rows) == 94 and float(rows[-1][-1]) == 58504514971
+            cur.execute(stored_sql.rstrip(";"))
+            assert [float(r[5]) for r in cur.fetchall()] == [49077976992, 58504514972]
+    finally:
+        conn.close()
 
 
 def test_whether_the_briefing_leads_with_the_month_is_one_switch(built):

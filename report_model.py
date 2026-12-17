@@ -326,8 +326,12 @@ class GaccPage:
     # month; the page then keeps its previous form (euro-basis cards, the
     # single standout, the unranked since-last table).
     # The release in five lines: {title, kicker, lines: [{key, label, text,
-    # basis, finding_ids}], wording: [{say, not, why}], caution}. Computed
-    # sentences with no model in the path; each line cites its findings.
+    # basis, finding_ids}], notes: [{key, label, text, finding_ids}],
+    # wording: [{say, not, why}], caution}. Computed sentences with no model
+    # in the path; each line cites its findings. `notes` (absent or empty on
+    # the GACC page) carries what the lines must be read with: comparisons
+    # held back, the month being a first figure set against revised ones, or
+    # how far the cards stand from the source's revised series.
     brief: Optional[dict] = None
     # What stands out: {fixed: [...world, EU, UK, US rows...], unusual:
     # {rows, qualified, shown, rest, rest_unlisted, split, rule, null},
@@ -338,7 +342,8 @@ class GaccPage:
     ranked: Optional[dict] = None
     # Before the next release: {period, period_label, shape, expected,
     # lines: [{label, latest, thresholds}], distortions, caution}.
-    # Thresholds, not forecasts.
+    # Thresholds, not forecasts. A source whose comparisons are held back has
+    # `lines: []` and a `note` saying why (with `finding_ids`).
     preview: Optional[dict] = None
 
 

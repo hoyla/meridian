@@ -9,10 +9,11 @@ real figure says so.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
 import comparative_facts as cf
+import eurostat_current
 import release_brief as rb
 from comparative_facts import Line, Point, Series, Wording, month_add
 
@@ -85,35 +86,116 @@ def gacc_partner(line_id: str, name: str | None, exports: Series,
     return out
 
 
+# The day and hour Eurostat's data service stamped on the series read on
+# 16 December 2026 (the real stamp; see tests/fixtures/
+# eurostat_current_totals.PROVENANCE.md).
+VINTAGE_STAMP = datetime(2026, 12, 16, 11, 0, tzinfo=timezone(timedelta(hours=1)))
+GBP_EUR = 1.15
+
+
+def _totals(s: Series) -> dict:
+    return {p.period: (p.value, tuple(p.obs_ids)) for p in s.points}
+
+
+def vintage_meta(first: date, last: date, *, vintage_id: int = 1,
+                 stamp: datetime = VINTAGE_STAMP) -> eurostat_current.VintageMeta:
+    """A version of Eurostat's current series reaching `last`, as
+    `eurostat_current.latest_vintage` returns it."""
+    return eurostat_current.VintageMeta(
+        id=vintage_id, snapshot_id=vintage_id,
+        source_url=eurostat_current.series_url(),
+        content_sha256=f"{vintage_id:064x}", source_updated_at=stamp,
+        fetched_at=stamp + timedelta(hours=1), first_period=first, last_period=last)
+
+
+def current_series(imports: Series, exports: Series, *, reaches: date | None = None,
+                   vintage_id: int = 1) -> dict:
+    """Eurostat's current series as `comparative_facts._eurostat_current`
+    returns it, from two series. `reaches` cuts it short of the stored
+    months (the state on a release morning, before Eurostat's data service
+    carries the new month)."""
+    imp = {p.period: (p.value, [next(_IDS)]) for p in imports.points
+           if reaches is None or p.period <= reaches}
+    exp = {p.period: (p.value, [next(_IDS)]) for p in exports.points
+           if reaches is None or p.period <= reaches}
+    last = min(max(imp), max(exp))
+    return {"meta": vintage_meta(min(imp), last, vintage_id=vintage_id),
+            "import": imp, "export": exp}
+
+
 def europe_reporter(family: str, reporter: str, imports: Series,
-                    exports: Series, *, currency: str) -> list[Line]:
-    """Eurostat's EU-27 lines or HMRC's UK lines for China alone, as
-    `load_europe_lines` builds them (the balance is imports minus exports)."""
-    who, whose = (("EU-27", "the EU-27's") if reporter == "eu27"
-                  else ("UK", "the UK's"))
-    balance = cf._balance_series(imports, exports)
-    subjects = {"import": f"{who} imports from China",
-                "export": f"{who} exports to China",
-                "balance": f"{whose} goods trade balance with China"}
-    out = []
-    for flow, s in (("import", imports), ("export", exports), ("balance", balance)):
-        out.append(Line(
-            key=f"{family}:{reporter}:cn_only:{flow}", family=family, flow=flow,
-            subject=subjects[flow],
-            entity={"reporter_scope": reporter, "partner_scope": "cn_only",
-                    "partners": ["CN"], "name": who},
-            bases={currency: s},
-            wordings={currency: Wording(
-                subject=subjects[flow], currency=currency,
-                kind="balance" if flow == "balance" else "flow",
-                positive_noun="deficit", negative_noun="surplus")},
-            primary_order=(currency,),
-            anchors=sorted(p.period for p in s.points),
-            fixed_place="eu" if reporter == "eu27" else "uk",
-            caveat_codes=["first_print"],
-            partner_key=f"{family}:{reporter}:cn_only",
-        ))
-    return out
+                    exports: Series, *, currency: str,
+                    footing: str | None = None,
+                    stored_imports: Series | None = None,
+                    stored_exports: Series | None = None,
+                    scope: str = "cn_only") -> list[Line]:
+    """Eurostat's EU-27 lines or HMRC's UK lines, built by the same
+    functions `load_europe_lines` uses (the balance is imports minus
+    exports).
+
+    For Eurostat, `imports` and `exports` are Eurostat's current series and
+    `footing` picks the state a run can be in:
+      'current' (the default): the current series reaches the latest month.
+          `stored_imports` / `stored_exports` give what Meridian first
+          stored where that differs (the same figures by default).
+      'pending': the current series stops a month short of the latest
+          stored month.
+      'stored_withheld': no current series has been read; the lines are on
+          `stored_*` (or on `imports` / `exports`) alone.
+    HMRC lines are always 'stored' (as first stored, drift not measured)."""
+    partners = ["CN"] if scope == "cn_only" else ["CN", "HK", "MO"]
+    if family == "hmrc":
+        assert footing in (None, "stored") and currency == "GBP"
+        uk_imp = {p.period: (p.value, p.value * GBP_EUR) for p in imports.points}
+        uk_exp = {p.period: (p.value, p.value * GBP_EUR) for p in exports.points}
+        return cf.uk_lines(scope, partners, uk_imp, uk_exp, ids_resolver=None)
+    assert family == "eurostat" and reporter == "eu27" and currency == "EUR"
+    footing = footing or "current"
+    stored_imp = _totals(stored_imports or imports)
+    stored_exp = _totals(stored_exports or exports)
+    if footing == "current":
+        current = current_series(imports, exports)
+    elif footing == "pending":
+        latest = min(max(stored_imp), max(stored_exp))
+        current = current_series(imports, exports, reaches=month_add(latest, -1))
+    elif footing == "stored_withheld":
+        current = None
+    else:
+        raise ValueError(footing)
+    return cf.eu27_lines(scope, partners, stored_imp, stored_exp, current)
+
+
+REAL_EU_LAST = date(2026, 10, 1)
+
+
+def real_eu_series(which: str) -> tuple[Series, Series]:
+    """The real EU-27/China monthly series (imports, exports), January 2019
+    to October 2026: 'current' as Eurostat published it on 16 December 2026,
+    'stored' as Meridian first stored it
+    (fixtures/eurostat_current_totals.PROVENANCE.md)."""
+    import json
+    from pathlib import Path
+
+    name = {"current": "eu27_cn_only_monthly_current_2026-12-16.json",
+            "stored": "eu27_cn_only_monthly_2019_2026.json"}[which]
+    rows = json.loads((Path(__file__).parent / "fixtures" / name).read_text())["rows"]
+    by_month = {date.fromisoformat(iso): (imp, exp) for iso, imp, exp in rows}
+    assert max(by_month) == REAL_EU_LAST and min(by_month) == START
+    imp = Series([Point(m, float(v[0]), obs_ids=(1000 + n,))
+                  for n, (m, v) in enumerate(sorted(by_month.items()))])
+    exp = Series([Point(m, float(v[1]), obs_ids=(2000 + n,))
+                  for n, (m, v) in enumerate(sorted(by_month.items()))])
+    return imp, exp
+
+
+def real_eu_lines(footing: str, *, scope: str = "cn_only") -> list[Line]:
+    """The EU-27 lines on the real figures, in one footing (see
+    `europe_reporter`)."""
+    cur_imp, cur_exp = real_eu_series("current")
+    sto_imp, sto_exp = real_eu_series("stored")
+    return europe_reporter("eurostat", "eu27", cur_imp, cur_exp, currency="EUR",
+                           footing=footing, stored_imports=sto_imp,
+                           stored_exports=sto_exp, scope=scope)
 
 
 def facts(lines: list[Line], anchor: date = ANCHOR, *, family: str = "gacc",

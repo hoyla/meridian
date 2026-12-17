@@ -439,12 +439,40 @@ _CAVEAT_GLOSSARY: dict[str, str] = {
         "headline scale, not for tight quantitative claims."
     ),
     "first_print": (
-        "Every month is compared as it stood when it was first published. "
-        "GACC's preliminary figures and Eurostat's and HMRC's first releases "
-        "are all revised later, and those revisions are not applied here. A "
-        "record or a growth rate on first-release figures can differ a little "
-        "from the same claim on the source's current series: say 'on "
-        "first-release figures' or check the source before printing a record."
+        "Every month is compared as GACC first published it, read from that "
+        "month's own release page. GACC revises earlier months later, and "
+        "the growth rates it prints compare with its revised figure; in the "
+        "month checked the two differed by a tenth of a percentage point. "
+        "Where GACC prints a rate, quote that one. Say 'in first-release "
+        "data held' for a record."
+    ),
+    "first_stored": (
+        "Each month was stored once, when Meridian first read it, and has "
+        "not been read again. The source has revised earlier months since. "
+        "A rate, record or running total on these stored months is "
+        "Meridian's arithmetic, not the source's figure: take the rate for "
+        "publication from the source's own release. For Eurostat the drift "
+        "is measured and large, so the pages withhold such comparisons; for "
+        "HMRC it has not been measured."
+    ),
+    "eurostat_current_series": (
+        "Computed on Eurostat's whole monthly series as it published it on "
+        "the date named with the figure, with earlier months as Eurostat has "
+        "revised them. This is the basis of the growth rates in Eurostat's "
+        "own release. The latest month is a first estimate set against "
+        "revised months, and Eurostat's first figures for imports from China "
+        "have later been raised by several per cent (December 2025: first "
+        "given as €45.2bn, up 10.2%; €47.4bn, up 13.8%, in the series as "
+        "published on 16 December 2026). Call the month's figure provisional "
+        "and do not treat a first rate as settled. Every version read is "
+        "kept."
+    ),
+    "comparisons_withheld": (
+        "Only the month's own figure is given. Its rate, records and running "
+        "totals are withheld, because Eurostat's current series had not been "
+        "read, or had not yet been updated with this month, when the finding "
+        "was computed. Take year-on-year rates from Eurostat's release until "
+        "it has."
     ),
     "gacc_eu_series_starts_2020_03": (
         "GACC's EU figures included the UK until January 2020. The series "

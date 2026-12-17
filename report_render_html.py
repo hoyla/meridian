@@ -2164,9 +2164,12 @@ def _swing_colour(delta: float) -> str:
 
 def _brief_html(b: dict | None, payloads: dict | None) -> str:
     """The release in five lines: a label, a computed sentence or two, the
-    basis of its figures and the findings it cites, per line; then the paired
-    say / do-not-say wordings (folded) and the standing caution. '' when the
-    page has no brief (it then opens as it did before)."""
+    basis of its figures and the findings it cites, per line; then any note
+    the lines need to be read with (comparisons held back, the month being a
+    first figure set against revised ones, or how far the cards below stand
+    from the source's revised figures), the paired say /
+    do-not-say wordings (folded) and the standing caution. '' when the page
+    has no brief (it then opens as it did before)."""
     if not b or not b.get("lines"):
         return ""
     out = [f'<h2 class="lead">{_t(b.get("title"))}</h2>']
@@ -2183,6 +2186,14 @@ def _brief_html(b: dict | None, payloads: dict | None) -> str:
             f'<div class="fl-body"><p class="fl-text">{_t(ln.get("text"))}</p>'
             f"{basis}{prov}</div></div>")
     out.append("</div>")
+    # Notes are never folded: a reader who sees a figure with no rate beside
+    # it must see why without opening anything.
+    for n in b.get("notes") or []:
+        prov = _prov_tokens(n.get("finding_ids"), payloads, summary_class="fl-prov")
+        out.append(
+            '<div class="fl-note">'
+            f'<p><span class="fl-note-label">{_t(n.get("label"))}</span> '
+            f'{_t(n.get("text"))}</p>{prov}</div>')
     pairs = b.get("wording") or []
     if pairs:
         items = "".join(
@@ -2213,6 +2224,10 @@ def _preview_block_html(block: dict, payloads: dict | None, *, heading: bool) ->
     if due:
         out.append(f'<p class="kicker">Figures for {_t(block.get("period_label"))} '
                    f"are due {due}.</p>")
+    if block.get("note"):
+        # Why this source lists no thresholds (its comparisons are held back).
+        prov = _prov_tokens(block.get("finding_ids"), payloads, summary_class="fl-prov")
+        out.append(f'<div class="fl-note"><p>{_t(block["note"])}</p>{prov}</div>')
     rows = []
     for row in block.get("lines") or []:
         ths = "".join(
@@ -2238,16 +2253,23 @@ def _preview_block_html(block: dict, payloads: dict | None, *, heading: bool) ->
 
 def _preview_html(pv: dict | None, payloads: dict | None) -> str:
     """Before the next release: thresholds (never forecasts) and known
-    distortions, for each source the tab covers. '' when there is none."""
-    if not pv or not pv.get("lines"):
+    distortions, for each source the tab covers. A source whose comparisons
+    are held back keeps its due date and says why it lists nothing. '' when
+    no source has either."""
+    if not pv:
         return ""
     blocks = [pv] + list(pv.get("more") or [])
+    if not any(b.get("lines") or b.get("note") for b in blocks):
+        return ""
     multi = len(blocks) > 1
     out = ['<h2 class="lead">Before the next release</h2>']
     # The caution leads the section, not trails it: the risk named in the
-    # review is a threshold read as a forecast.
-    if pv.get("caution"):
-        out.append(f'<p class="note preview-caution">{_t(pv["caution"])}</p>')
+    # review is a threshold read as a forecast. It is about thresholds, so it
+    # appears only when some source lists one.
+    caution = next((b["caution"] for b in blocks
+                    if b.get("lines") and b.get("caution")), "")
+    if caution:
+        out.append(f'<p class="note preview-caution">{_t(caution)}</p>')
     for block in blocks:
         out.append(_preview_block_html(block, payloads, heading=multi))
     return "".join(out)
@@ -3775,6 +3797,10 @@ footer{padding:18px 28px 28px;border-top:1px solid var(--line);font-size:12px;co
 .fl-text{font-family:var(--font-body);font-size:16px;line-height:1.5;color:var(--ink);margin:0}
 .fl-basis{font-family:var(--font-sans);font-size:12.5px;line-height:1.4;color:var(--muted);margin:5px 0 0}
 .fl-body details.prov{margin-top:5px}
+.fl-note{font-family:var(--font-sans);font-size:14px;line-height:1.45;color:var(--ink);background:var(--surface-alt);border-left:4px solid var(--masthead);padding:9px 14px;margin:0 0 12px}
+.fl-note p{margin:0}
+.fl-note-label{font-weight:700;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--masthead);margin-right:6px}
+.fl-note details.prov{margin-top:5px}
 .fl-prov,details.prov>summary.fl-prov{font-size:12px;color:var(--muted);margin-top:5px}
 @media(max-width:640px){.fl{grid-template-columns:1fr;gap:2px}.fl-label{padding-top:0}}
 .prov-one+.prov-one{margin-top:10px;padding-top:10px;border-top:1px dotted var(--line)}

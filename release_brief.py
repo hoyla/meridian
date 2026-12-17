@@ -108,7 +108,7 @@ class Fact:
     """One live comparative_facts finding, read on one of its currencies
     (its primary one unless `currency` names another it holds)."""
 
-    __slots__ = ("fid", "detail", "currency", "basis")
+    __slots__ = ("fid", "detail", "currency", "basis", "withheld_basis")
 
     def __init__(self, fid: int, detail: dict, currency: str | None = None) -> None:
         self.fid = fid
@@ -118,7 +118,27 @@ class Fact:
         if ccy not in bases and bases:
             ccy = sorted(bases)[0]
         self.currency = ccy
-        self.basis = bases.get(ccy) or {}
+        full = bases.get(ccy) or {}
+        self.withheld_basis: dict | None = None
+        if (self.detail.get("vintage") or {}).get("comparisons") == "withheld":
+            # The one gate. The finding's comparisons rest on earlier months
+            # that are not on the same footing as its month (see
+            # comparative_facts._vintage_block), so everything but the
+            # month's own figure is taken out of reach here, once, and no
+            # sentence builder below can show a rate, a record, a run, a
+            # running total or a threshold from it. The comparisons as
+            # computed stay on `withheld_basis` for the dry run.
+            nxt = full.get("next_release") or {}
+            self.withheld_basis = full
+            full = {
+                "currency": full.get("currency"), "kind": full.get("kind"),
+                "level": full.get("level") or {},
+                "changes": {}, "facts": [],
+                "next_release": {k: nxt[k] for k in ("period", "months", "shape")
+                                 if k in nxt},
+                "window": full.get("window") or {},
+            }
+        self.basis = full
 
     # -- identity -----------------------------------------------------------
 
@@ -154,6 +174,57 @@ class Fact:
     def promotion(self) -> dict:
         return self.detail.get("promotion") or {}
 
+    # -- footing ------------------------------------------------------------
+
+    @property
+    def vintage(self) -> dict:
+        """What footing the finding's months are on
+        (comparative_facts._vintage_block)."""
+        return self.detail.get("vintage") or {}
+
+    @property
+    def comparisons_ok(self) -> bool:
+        """False when only the month's own figure may be shown."""
+        return self.vintage.get("comparisons") != "withheld"
+
+    @property
+    def on_current_series(self) -> bool:
+        """Whether the figures are the source's current series (Eurostat's,
+        read from its data service) and not months as first stored."""
+        return (self.vintage.get("basis") == cf.VINTAGE_SOURCE_CURRENT
+                and self.comparisons_ok)
+
+    def as_of_words(self) -> str:
+        """'16 December 2026': the day the current series was published."""
+        iso = self.vintage.get("as_of")
+        return _day_month_year(date.fromisoformat(iso)) if iso else ""
+
+    @property
+    def footing(self) -> str:
+        """One word for what the page may say about the line:
+
+        'first_release'    each month from the source's own first release
+                           (GACC).
+        'current'          the source's current series, comparisons shown
+                           (Eurostat, once its series includes the month).
+        'pending'          a current series is held but does not reach the
+                           month yet: the month's figure only.
+        'stored_withheld'  stored months only, and they are known to have
+                           drifted: the month's figure only.
+        'stored'           months as first stored, comparisons shown, drift
+                           not measured (HMRC)."""
+        basis = self.vintage.get("basis") or cf.VINTAGE_FIRST_RELEASE
+        if basis == cf.VINTAGE_SOURCE_CURRENT:
+            return "current" if self.comparisons_ok else "pending"
+        if basis == cf.VINTAGE_FIRST_STORED:
+            return "stored" if self.comparisons_ok else "stored_withheld"
+        return "first_release"
+
+    def covers_to_words(self) -> str:
+        """'September 2026': the latest month the current series reaches."""
+        iso = self.vintage.get("covers_to")
+        return cf.fmt_month(date.fromisoformat(iso)) if iso else ""
+
     # -- figures ------------------------------------------------------------
 
     @property
@@ -184,7 +255,8 @@ class Fact:
     def rate(self) -> tuple[float | None, str | None]:
         """The year-on-year rate a page shows and its basis: the source's own
         printed rate where it prints one, otherwise the rate computed from
-        the stored first-release figures."""
+        the line's own series (see `rate_basis_words` for how each is
+        labelled). No rate at all when comparisons are withheld."""
         y = self.yoy
         if y.get("printed_pct") is not None:
             return float(y["printed_pct"]), "printed"
@@ -318,7 +390,9 @@ def rate_basis_words(f: Fact, basis: str | None) -> str:
         if basis == "printed":
             return "GACC's printed rate"
         return f"computed from GACC's {_CCY_ADJ.get(f.currency, f.currency)} table as first published"
-    return "computed from the figures as first published"
+    if f.on_current_series:
+        return f"computed from Eurostat's figures as published on {f.as_of_words()}"
+    return "computed from the figures as Meridian first stored them"
 
 
 def _rate_clause(f: Fact, *, previous: bool = True) -> str:
@@ -444,6 +518,9 @@ def _figure_and_rate(s: str, f: Fact, *, previous: bool) -> str:
     """Append the year-on-year comparison to a sentence that has just stated
     the month's figure: the rate as a clause, or, where only the two-month
     comparison exists, that comparison in brackets."""
+    if not f.comparisons_ok:
+        # The month's own figure and nothing after it.
+        return s
     both = combined_year_earlier(f)
     if both:
         return f"{s} ({both})"
@@ -562,14 +639,51 @@ def _basis_note(facts: list[Fact], *, family: str) -> str:
             tail = ""
         return head + tail
     if family == "eurostat":
-        return ("Eurostat, EU-27, trade with China alone (no Hong Kong or "
-                "Macao), in euros. Rates are computed from the figures as "
-                "first published.")
+        f = facts[0]
+        head = ("Eurostat, EU-27, trade with China alone (no Hong Kong or "
+                "Macao), in euros")
+        if f.footing == "current":
+            return (f"{head}: Eurostat's figures as published on "
+                    f"{f.as_of_words()}, with earlier months as Eurostat has "
+                    "revised them. Rates are computed from that series, as "
+                    "Eurostat's own release computes them.")
+        if not f.comparisons_ok:
+            # The reason is stated once, in the note under the lines.
+            return (f"{head}, from Eurostat's monthly file. The month's "
+                    f"figure only: {_withheld_short(f)}.")
+        return (f"{head}. Rates are computed from the figures as Meridian "
+                "first stored them.")
     if family == "hmrc":
-        return ("HMRC, UK trade with China alone, in sterling as published. "
-                "A single UK month can be moved by one-off shipments (gold, "
-                "aircraft, machinery).")
+        return ("HMRC, UK trade with China alone, in sterling, each month as "
+                "Meridian first stored it. HMRC's later revisions are not "
+                "applied and their size has not been measured. A single UK "
+                "month can be moved by one-off shipments (gold, aircraft, "
+                "machinery).")
     return ""
+
+
+_WITHHELD_ADVICE = "Take year-on-year rates from Eurostat's release."
+
+
+def _withheld_short(f: Fact) -> str:
+    """The reason in a clause, for a place that points to the full note."""
+    if f.footing == "pending":
+        return (f"Eurostat's current series does not yet include "
+                f"{cf.fmt_month(f.period)}")
+    return "Eurostat's current series has not been read"
+
+
+def _withheld_reason(f: Fact) -> str:
+    """Why a line shows the month's figure and nothing else, in a sentence
+    a reporter can act on."""
+    if f.footing == "pending":
+        return (f"Eurostat's current series, as published on {f.as_of_words()}, "
+                f"reaches {f.covers_to_words()} and does not yet include "
+                f"{cf.fmt_month(f.period)}, so rates, records and running "
+                "totals are held back until it does.")
+    return ("Eurostat has revised earlier months since Meridian stored them ("
+            + cf.EUROSTAT_DRIFT_MEASURED + "), and its current series has not "
+            "been read, so rates, records and running totals are held back.")
 
 
 def _line(key: str, label: str, sentences: list[str], facts: list[Fact | None],
@@ -678,7 +792,8 @@ def select_thresholds(f: Fact) -> list[dict]:
             for t in same:
                 what = ("monthly figure" if t["kind"].startswith("record")
                         else month)
-                held = f"in data held since {_window_start_words(f)}"
+                holder = ((f.basis or {}).get("window") or {}).get("holder") or "data held"
+                held = f"in {holder} since {_window_start_words(f)}"
                 if t["kind"].endswith("high"):
                     extra.append(f"a rise would also be the highest {what} {held}")
                 else:
@@ -764,11 +879,31 @@ def known_distortions(family: str, facts: dict[str, Fact], keys: tuple[str, ...]
         out.append("A single UK month can be moved by one-off shipments (gold, "
                    "aircraft, machinery): check the commodity detail before "
                    "reading a monthly record as a trend.")
-    who = {"gacc": "GACC's preliminary figures are", "eurostat": "Eurostat's first figures are",
-           "hmrc": "HMRC's first figures are"}.get(family, "First figures are")
-    out.append(f"First print: {who} revised later, and Meridian compares each "
-               "month as it was first published.")
+    out.append(_revision_note(family, lead, facts))
     return out
+
+
+def _revision_note(family: str, lead: Fact | None,
+                   facts: dict[str, Fact] | None = None) -> str:
+    """What revisions do to the thresholds, for the footing the line is on."""
+    if family == "gacc":
+        return ("First print: GACC's preliminary figures are revised later, "
+                "and Meridian compares each month as it was first published.")
+    if family == "eurostat" and lead is not None and lead.footing == "current":
+        note = ("Revisions: the thresholds are measured against Eurostat's "
+                f"figures as published on {lead.as_of_words()}. Eurostat "
+                "revises earlier months with each release, so a threshold can "
+                "move before the next figures arrive, and the first figure "
+                "for a month is provisional.")
+        record = revision_record_words((facts or {}).get(_eu_key("import")),
+                                       (facts or {}).get(_eu_key("export")))
+        return note + (" " + record if record else "")
+    if family == "hmrc":
+        return ("First stored: HMRC revises earlier months, and each UK month "
+                "is compared as Meridian first stored it. How far the stored "
+                "months have drifted has not been measured.")
+    return ("First figures are revised later, and each month is compared as "
+            "Meridian first stored it.")
 
 
 def build_preview(facts: dict[str, Fact], lines: tuple[tuple[str, str], ...],
@@ -798,9 +933,10 @@ def build_preview(facts: dict[str, Fact], lines: tuple[tuple[str, str], ...],
                             "finding_id": t["finding_id"]} for t in ths],
             "finding_id": f.fid,
         })
-    if not rows:
+    withheld = not lead.comparisons_ok
+    if not rows and not withheld:
         return None
-    return {
+    block = {
         "period": period.isoformat(),
         "period_label": _when(period, months),
         "shape": nxt.get("shape") or "single",
@@ -811,6 +947,18 @@ def build_preview(facts: dict[str, Fact], lines: tuple[tuple[str, str], ...],
                     "would have to be to set a record or change direction. "
                     "None says what is likely."),
     }
+    if withheld:
+        # A threshold is a comparison with earlier months. When those are
+        # held back, the block keeps the date the next figures are due and
+        # says why it lists nothing, instead of vanishing.
+        block.update({
+            "lines": [], "distortions": [], "caution": "",
+            "note": ("No thresholds are listed for these lines: a threshold "
+                     "is measured against earlier months, and "
+                     f"{_withheld_short(lead)}."),
+            "finding_ids": [lead.fid],
+        })
+    return block
 
 
 def _due_words(e: dict) -> str:
@@ -838,9 +986,13 @@ def _next_line(facts: dict[str, Fact], keys: tuple[str, ...],
         sentences.append(f"To watch, for {kt['subject']}: {kt['text']}.")
         owner = next((f for f in facts.values() if f.fid == kt["finding_id"]), None)
         fids.append(owner)
-    return _line("next", "Next", sentences, fids,
-                 basis="A threshold, not a forecast. The full list is under "
-                       "Before the next release.")
+    # The note under the line describes the line: where it names no
+    # threshold (none is in reach, or comparisons are held back) it does not
+    # say "a threshold".
+    basis = ("A threshold, not a forecast. The full list is under Before the "
+             "next release." if kt else
+             "Dates only. Any thresholds are listed under Before the next release.")
+    return _line("next", "Next", sentences, fids, basis=basis)
 
 
 # ---------------------------------------------------------------------------
@@ -1707,8 +1859,11 @@ def europe_brief(eu: dict[str, Fact], uk: dict[str, Fact], *,
         lines.append({
             "key": "drivers", "label": "Drivers", "text": " ".join(sentences),
             "basis": ("12-month totals against the 12 months before, with Hong "
-                      "Kong and Macao. Watched groups overlap and do not cover "
-                      "all trade, so these do not add up to the total change."),
+                      "Kong and Macao, each month as Meridian first stored it "
+                      "(Eurostat's later revisions are not applied, and their "
+                      "size for product groups has not been measured). Watched "
+                      "groups overlap and do not cover all trade, so these do "
+                      "not add up to the total change."),
             "finding_ids": fids,
         })
 
@@ -1732,27 +1887,210 @@ def europe_brief(eu: dict[str, Fact], uk: dict[str, Fact], *,
 
     if not lines:
         return None
+    tail = (" The cards below give the slower 12-month figures, which include "
+            "Hong Kong and Macao. Computed lines with no model in the path.")
+    notes: list[dict] = []
+    if ei.footing == "current":
+        kicker = ("The single month first, for China alone. EU-27 figures are "
+                  f"Eurostat's as published on {ei.as_of_words()}, with earlier "
+                  "months as revised; UK figures are HMRC's as Meridian first "
+                  "stored them." + tail)
+        caution = ("One month is not a trend. Each line carries the comparison "
+                   "that places the month.")
+        for note in (_first_figure_note(ei, ee), _cards_note(eu)):
+            if note:
+                notes.append(note)
+    elif not ei.comparisons_ok:
+        kicker = ("The single month first, for China alone: the EU-27 month as "
+                  "Eurostat first published it, and the UK month as Meridian "
+                  "first stored it." + tail)
+        caution = ("One month is not a trend. The EU-27 lines give the month's "
+                   "figures only, for the reason stated under them.")
+        notes.append({
+            "key": "comparisons_withheld",
+            "label": "Comparisons held back",
+            "text": _withheld_reason(ei) + " " + _WITHHELD_ADVICE,
+            "finding_ids": [ei.fid],
+        })
+    else:
+        kicker = ("The single month first, for China alone, from Eurostat "
+                  "and HMRC as Meridian first stored each month." + tail)
+        caution = ("One month is not a trend. Each line carries the comparison "
+                   "that places the month.")
     return {
         "title": f"{cf.fmt_month(ei.period)} in five lines",
-        "kicker": ("The single month first, for China alone, from Eurostat "
-                   "and HMRC as first published. The cards below give the "
-                   "slower 12-month figures, which include Hong Kong and "
-                   "Macao. Computed lines with no model in the path."),
+        "kicker": kicker,
         "lines": lines,
+        "notes": notes,
         "wording": _europe_wording(ei, eb),
-        "caution": ("One month is not a trend, and these are first prints. "
-                    "Each line carries the comparison that places the month."),
+        "caution": caution,
+    }
+
+
+# The first-figure note is shown when Eurostat has moved at least one of the
+# twelve months before the month by this much since Meridian first stored it.
+FIRST_FIGURE_NOTE_MIN = 0.01
+
+
+def _moved_range_words(lo: float, hi: float) -> str:
+    """Where a range of revisions stands against the first-stored figures:
+    '0.6% to 6.0% above', 'between 0.3% below and 1.5% above', 'level with'."""
+    tiny = cf.REVISION_SHOWN_MIN
+    if lo >= tiny:
+        return (f"{_pct(hi)} above" if _pct(lo) == _pct(hi)
+                else f"{_pct(lo)} to {_pct(hi)} above")
+    if hi <= -tiny:
+        return (f"{_pct(abs(lo))} below" if _pct(abs(lo)) == _pct(abs(hi))
+                else f"{_pct(abs(hi))} to {_pct(abs(lo))} below")
+    if lo > -tiny and hi < tiny:
+        return "level with"
+    if lo > -tiny:
+        return f"up to {_pct(hi)} above"
+    if hi < tiny:
+        return f"up to {_pct(abs(lo))} below"
+    return f"between {_pct(abs(lo))} below and {_pct(hi)} above"
+
+
+def _twelve_before(f: Fact | None) -> dict:
+    if f is None or f.footing != "current":
+        return {}
+    return ((f.vintage.get("first_stored") or {}).get("twelve_before")) or {}
+
+
+def revision_record_words(ei: Fact | None, ee: Fact | None = None) -> str | None:
+    """How far Eurostat has moved the twelve months before the month since
+    Meridian first stored each, for imports and (where held) exports, from
+    the stored comparison in the findings. None when no finding carries it."""
+    tb = _twelve_before(ei)
+    if not tb:
+        return None
+    span = (f"{cf.fmt_month(date.fromisoformat(tb['start']))} to "
+            f"{cf.fmt_month(date.fromisoformat(tb['end']))}")
+    out = (f"For the {tb['months']} months before ({span}), Eurostat's current "
+           f"import figures stand {_moved_range_words(tb['min_pct'], tb['max_pct'])} "
+           "what Meridian stored when it first read each month")
+    te = _twelve_before(ee)
+    if te and (te["start"], te["end"]) == (tb["start"], tb["end"]):
+        words = _moved_range_words(te["min_pct"], te["max_pct"])
+        out += ("; its export figures are unchanged" if words == "level with"
+                else f"; its export figures stand {words}")
+    return out + "."
+
+
+def _first_figure_note(ei: Fact, ee: Fact | None) -> dict | None:
+    """Beside rates computed as Eurostat's release computes them: the latest
+    month is a first figure and the months it is set against are revised.
+    The size of what that can be worth is measured, not asserted: how far
+    Eurostat has moved the twelve months before since Meridian first stored
+    each (detail.vintage.first_stored.twelve_before). Shown when at least
+    one of those months moved by FIRST_FIGURE_NOTE_MIN."""
+    tb = _twelve_before(ei)
+    if not tb:
+        return None
+    te = _twelve_before(ee)
+    widest = max([abs(tb["min_pct"]), abs(tb["max_pct"])]
+                 + ([abs(te["min_pct"]), abs(te["max_pct"])] if te else []))
+    if widest < FIRST_FIGURE_NOTE_MIN:
+        return None
+    month = cf.fmt_month(ei.period)
+    moved = ((ei.vintage.get("first_stored") or {}).get("anchor") or {}).get("pct")
+    if moved is not None and abs(moved) >= cf.REVISION_SHOWN_MIN:
+        first = (f"Eurostat has so far moved its import figure for {month} "
+                 f"{'up' if moved > 0 else 'down'} by {_pct(abs(moved))} since "
+                 "Meridian first stored it, and the rates above set that month "
+                 "against months Eurostat has had longer to revise.")
+    else:
+        first = (f"{month} is Eurostat's first figure for the month, and the "
+                 "rates above set it against months Eurostat has since "
+                 "revised, as its own release does.")
+    text = first + " " + revision_record_words(ei, ee)
+    pct, _basis = ei.rate()
+    every_up = tb["down"] == 0 and tb["up"] == tb["months"]
+    every_down = tb["up"] == 0 and tb["down"] == tb["months"]
+    if pct is not None and abs(pct) >= cf.REVISION_SHOWN_MIN and (every_up or every_down):
+        # Arithmetic, not a forecast: the same revision applied to the month
+        # itself moves its rate this way.
+        rising = pct > 0
+        larger = rising == every_up
+        text += (f" If {month}'s imports are {'raised' if every_up else 'lowered'} "
+                 f"in the same way, the {'rise' if rising else 'fall'} on a year "
+                 f"earlier will come out {'larger' if larger else 'smaller'} than "
+                 f"{_pct(abs(pct))}.")
+    fids = [ei.fid] + ([ee.fid] if te else [])
+    return {"key": "first_figure", "label": "First figure", "text": text,
+            "finding_ids": fids}
+
+
+# The Full briefing's cards are built by the 12-month analysers on the months
+# as Meridian first stored them, and they include Hong Kong and Macao. A gap
+# from Eurostat's current series below this share is not worth a note.
+CARDS_NOTE_MIN_GAP = 0.005
+
+
+def _cards_note(eu: dict[str, Fact]) -> dict | None:
+    """How far the cards' 12-month totals stand from Eurostat's current
+    figures, from the stored comparison in the cn_hk_mo findings
+    (detail.vintage.first_stored.rolling_12m). None when no finding carries
+    the comparison or the gap is small."""
+    wide = "eurostat:eu27:cn_hk_mo"
+    parts: list[str] = []
+    fids: list[int] = []
+    end = None
+    for flow, words in (("import", "imports"), ("export", "exports"),
+                        ("balance", "the goods trade deficit")):
+        f = eu.get(f"{wide}:{flow}")
+        if f is None or f.footing != "current":
+            continue
+        r = ((f.vintage.get("first_stored") or {}).get("rolling_12m")) or {}
+        if r.get("pct") is None or abs(r["pct"]) < CARDS_NOTE_MIN_GAP:
+            continue
+        if flow == "balance" and (r["stored"] < 0 or r["current"] < 0):
+            continue                      # a surplus: not worded here
+        end = end or date.fromisoformat(r["end"])
+        gap = f"{_pct(abs(r['pct']))} {'more' if r['pct'] > 0 else 'less'}"
+        parts.append(f"{words} {cf.fmt_money(r['stored'], f.currency)} on the "
+                     f"stored months and {cf.fmt_money(r['current'], f.currency)} "
+                     f"on Eurostat's current figures ({gap})")
+        fids.append(f.fid)
+    if not parts:
+        return None
+    listed = parts[0] if len(parts) == 1 else "; ".join(parts[:-1]) + "; and " + parts[-1]
+    return {
+        "key": "cards_on_stored_months",
+        "label": "The 12-month cards",
+        "text": ("The cards below are built on the months as Meridian first "
+                 "stored them, not on Eurostat's revised series. For EU-27 "
+                 "trade with China, Hong Kong and Macao over the 12 months to "
+                 f"{cf.fmt_month(end)}: {listed}. Check a 12-month total "
+                 "from a card against Eurostat's current figures before "
+                 "quoting it."),
+        "finding_ids": fids,
     }
 
 
 def _europe_wording(ei: Fact, eb: Fact | None) -> list[dict]:
+    month = _MONTHS[ei.period.month - 1]
+    money = cf.fmt_money(ei.value, ei.currency)
+    on = ("on Eurostat's figures as published on " + ei.as_of_words()
+          if ei.footing == "current" else "on Eurostat's first figures")
     pairs = [{
-        "say": (f"EU imports from China were {cf.fmt_money(ei.value, ei.currency)} "
-                f"in {_MONTHS[ei.period.month - 1]}, on Eurostat's first figures."),
-        "not": f"China exported {cf.fmt_money(ei.value, ei.currency)} to the EU.",
+        "say": f"EU imports from China were {money} in {month}, {on}.",
+        "not": f"China exported {money} to the EU.",
         "why": ("China's own customs figures count the same trade on a "
                 "different valuation and timing. They are on the GACC-only tab."),
     }]
+    if not ei.comparisons_ok:
+        pairs.append({
+            "say": "The year-on-year rate Eurostat's release gives for the month.",
+            "not": ("A rate worked out against an older download of the month "
+                    "a year earlier."),
+            "why": ("Eurostat revises earlier months ("
+                    + cf.EUROSTAT_DRIFT_MEASURED + ")."),
+        })
+        return pairs
+    rate_pair = _revised_rate_pair(ei)
+    if rate_pair:
+        pairs.append(rate_pair)
     ref = eb or ei
     pairs.append({
         "say": (f"The largest since {_window_start_words(ref)}, the start of "
@@ -1763,6 +2101,57 @@ def _europe_wording(ei: Fact, eb: Fact | None) -> list[dict]:
                 "before writing \"record\"."),
     })
     return pairs
+
+
+# A rate on the stored months must differ from the rate on Eurostat's
+# current series by at least this (in rate points) to be worth a paired
+# example.
+REVISED_RATE_PAIR_MIN = 0.005
+
+
+def _revised_rate_pair(ei: Fact) -> dict | None:
+    """'Say up 14.8%. Not up 19.2%.' The trap the stored months set, shown
+    with the line's own figures: the rate on Eurostat's current series and the
+    rate on the same two months as Meridian first stored them. Both are in the
+    finding (detail.vintage.first_stored). The reason names whichever of the
+    two months Eurostat has moved; a month that has not moved is not named."""
+    if ei.footing != "current":
+        return None
+    pct, basis = ei.rate()
+    fs = ei.vintage.get("first_stored") or {}
+    stored_pct = fs.get("stored_yoy_pct")
+    if pct is None or stored_pct is None:
+        return None
+    if abs(stored_pct - pct) < REVISED_RATE_PAIR_MIN:
+        return None
+    moved: list[str] = []
+    for name in ("year_earlier", "anchor"):
+        blk = fs.get(name) or {}
+        if blk.get("pct") is None or abs(blk["pct"]) < cf.REVISION_SHOWN_MIN:
+            continue
+        moved.append(f"{cf.fmt_month(date.fromisoformat(blk['period']))} "
+                     f"{'up' if blk['pct'] > 0 else 'down'} by {_pct(abs(blk['pct']))}")
+    if not moved:
+        return None
+    one = len(moved) == 1
+    why = (f"Eurostat has revised {' and '.join(moved)} since Meridian "
+           f"first stored {'it' if one else 'them'}. Against the first-stored "
+           f"{'figure' if one else 'figures'} the change comes out at "
+           f"{_pct(abs(stored_pct))}, which is not the rate Eurostat's "
+           "release gives.")
+    prior = fs.get("year_earlier") or {}
+    if one and abs(prior.get("pct") or 0.0) >= cf.REVISION_SHOWN_MIN:
+        # Only the year-earlier month has moved, so the stored rate sets two
+        # first-stored figures against each other: exactly the rate a like
+        # revision of the month itself would produce.
+        why += (f" It is the rate that would result if {cf.fmt_month(ei.period)} "
+                "were in time revised by as much.")
+    return {
+        "say": (f"EU imports from China were {_updown(pct)} on a year earlier "
+                f"({rate_basis_words(ei, basis)})."),
+        "not": f"{_cap(_updown(stored_pct))}.",
+        "why": why,
+    }
 
 
 EUROPE_PREVIEW_LINES: tuple[tuple[str, str], ...] = (
@@ -1820,7 +2209,7 @@ def method_guides() -> list[dict]:
                 "Phrases such as **the highest since**, **the sixth month "
                 "running** and **98% of the record year** are computed by "
                 "code from the stored figures and kept as findings, so each "
-                "cites the rows it compared. Six rules govern them.\n"
+                "cites the rows it compared. Seven rules govern them.\n"
                 "\n"
                 "- **The window is stated.** GACC series start in January "
                 "2019 (March 2020 for the EU, whose earlier figures include "
@@ -1832,16 +2221,47 @@ def method_guides() -> list[dict]:
                 "come from the exchange rate alone. UK facts are in sterling.\n"
                 "- **Printed and computed rates are kept apart.** Where GACC "
                 "prints a growth rate (its headline table), that rate is "
-                "shown and labelled. Elsewhere the rate is computed from the "
-                "figures as first published and labelled as such. A "
-                "comparison of rates uses one basis throughout.\n"
-                "- **First prints.** Each month is compared as it was first "
-                "published. Later revisions by the source are not applied.\n"
+                "shown and labelled. Elsewhere the rate is computed, and "
+                "labelled with the figures it is computed from. A comparison "
+                "of rates uses one basis throughout.\n"
+                "- **Each line says what footing its months are on.** GACC "
+                "months are first releases: each is read from that month's "
+                "own release, and GACC's later revisions are not applied. "
+                "EU-27 lines use Eurostat's current series, read from its "
+                "data service and kept as a dated version each time it "
+                "changes, so earlier months are as Eurostat has revised them "
+                "and rates are computed as Eurostat's own release computes "
+                "them. That sets the latest month, a first figure, against "
+                "months Eurostat has since revised; a note under the lines "
+                "says how far it has moved each of the twelve months before, "
+                "measured against what Meridian first stored. (Eurostat's "
+                "release of 13 February 2026 gave imports from China in "
+                "December 2025 as €45.2bn, up 10.2%; its series as published "
+                "on 16 December 2026 gives €47.4bn, up 13.8%.) UK months are "
+                "as Meridian first stored them; HMRC's later revisions are "
+                "not applied and their size has not been measured. Below the "
+                "five lines, the Full briefing's 12-month cards, product "
+                "groups and tables are still built on each month as first "
+                "stored.\n"
+                "- **A comparison is held back when its months are not on one "
+                "footing.** Meridian stores each Eurostat month once, from "
+                "that month's file, and Eurostat goes on revising: "
+                + cf.EUROSTAT_DRIFT_MEASURED + ". On the stored months, "
+                "October 2026 imports came out up 19.2% on a year earlier; "
+                "Eurostat's release of 16 December 2026 printed 14.8%, which "
+                "its current series reproduces. So when Eurostat's current "
+                "series does not yet include the month, or has not been read, "
+                "the page gives the month's figure and no rate, record, run "
+                "or running total. They stay in the finding, marked as "
+                "withheld.\n"
                 f"- **A record by a hair is worded as one.** Where a new high "
                 f"or low beats the previous one by less than "
                 f"{cf.NARROW_RECORD_MARGIN * 100:g}%, the line says \"by a "
                 "narrow margin\" and gives both figures, because a revision "
-                "could reverse it.\n"
+                "could reverse it. For EU-27 lines the margin is "
+                f"{cf.NARROW_RECORD_MARGIN_REVISED_SERIES * 100:g}%: "
+                "Eurostat was found to have moved the latest months by up to "
+                "about that much after first publishing them.\n"
                 "- **A month that is not held is named.** A comparison that "
                 "spans a month with no stored figure says which month, and a "
                 "run that crosses it is worded \"at least\".\n"
@@ -1917,9 +2337,12 @@ def method_guides() -> list[dict]:
                 "New Year against the year before, GACC's combined "
                 "January–February release, the first full-year totals in "
                 "December, one-off shipments in UK months, and the fact that "
-                "every first figure is revised later. Release dates are "
-                "marked as the source's published calendar or as our "
-                "estimate."
+                "every first figure is revised later. Thresholds for the "
+                "EU-27 lines are measured against Eurostat's current series "
+                "and can move when Eurostat revises an earlier month; when "
+                "that series does not yet include the latest month, no "
+                "threshold is listed. Release dates are marked as the "
+                "source's published calendar or as our estimate."
             ),
         },
     ]
@@ -1968,10 +2391,43 @@ def _dry_brief(brief: dict | None) -> list[str]:
         if ln.get("basis"):
             out.append(f"      basis: {ln['basis']}")
         out.append("")
+    for n in brief.get("notes") or []:
+        out.append(f"  NOTE ({n['label']}): {n['text']}")
     for w in brief.get("wording") or []:
         out.append(f"  SAY: {w['say']}")
         out.append(f"  NOT: {w['not']}  ({w['why']})")
     out.append(f"  CAUTION: {brief['caution']}")
+    return out
+
+
+def _dry_footing(facts: dict[str, Fact], keys: tuple[str, ...]) -> list[str]:
+    """What footing each named line's months are on and, where comparisons
+    are withheld from the pages, what they would have said (so a run shows
+    what is being held back)."""
+    out = ["Footing"]
+    for key in keys:
+        f = facts.get(key)
+        if f is None:
+            continue
+        v = f.vintage
+        out.append(f"  {f.subject}: {v.get('label') or f.footing} "
+                   f"[{f.footing}; comparisons {v.get('comparisons') or 'ok'}]")
+        fs = v.get("first_stored") or {}
+        for name, words in (("anchor", "the month"), ("year_earlier", "a year earlier")):
+            blk = fs.get(name) or {}
+            if blk.get("pct") is not None:
+                out.append(f"      {words}: stored {cf.fmt_money(blk['stored'], f.currency)}, "
+                           f"current {cf.fmt_money(blk['current'], f.currency)} "
+                           f"({blk['pct'] * 100:+.2f}%)")
+        if fs.get("stored_yoy_pct") is not None:
+            out.append(f"      rate on the stored months: {signed_pct(fs['stored_yoy_pct'])}")
+        if f.withheld_basis is not None:
+            wy = (f.withheld_basis.get("changes") or {}).get("yoy") or {}
+            if wy.get("pct") is not None:
+                out.append(f"      WITHHELD rate: {signed_pct(wy['pct'])}")
+            held = [x["text"] for x in (f.withheld_basis.get("facts") or []) if x.get("notable")]
+            for text in held:
+                out.append(f"      WITHHELD: {text}")
     return out
 
 
@@ -1990,9 +2446,12 @@ def _dry_preview(preview: dict | None) -> list[str]:
             out.append(f"  {row['label']} (latest: {row['latest']})")
             for t in row["thresholds"]:
                 out.append(f"     - {t['text']}  <{t['kind']}>")
+        if block.get("note"):
+            out.append(f"  NOTE: {block['note']}")
         for d in block.get("distortions") or []:
             out.append(f"  ! {d}")
-        out.append(f"  {block['caution']}")
+        if block.get("caution"):
+            out.append(f"  {block['caution']}")
     return out
 
 
@@ -2280,6 +2739,9 @@ def dry_run_report(months: int = 12, period: date | None = None) -> str:
         except Exception as e:   # the lines stand without the product groups
             out.append(f"   (product-group drivers unavailable: {e})")
         out += _dry_brief(europe_brief(eu, uk, groups=groups, uk_latest=uk_latest))
+        out += [""] + _dry_footing(dict(eu, **uk), (
+            _eu_key("import"), _eu_key("export"), _eu_key("balance"),
+            _uk_key("import"), _uk_key("export"), _uk_key("balance")))
         out += [""] + _dry_preview(europe_preview(eu, uk_latest or uk))
     else:
         out.append("== Eurostat: no EU-27 China-only import line held ==")

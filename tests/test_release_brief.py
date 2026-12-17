@@ -14,8 +14,6 @@ drivers by money, and thresholds that are never worded as forecasts.
 
 from __future__ import annotations
 
-import json
-import pathlib
 from datetime import date
 
 import pytest
@@ -24,11 +22,10 @@ import comparative_facts as cf
 import release_brief as rb
 from comparative_facts import Point, Series, month_add
 from tests.brief_lines import (
-    ANCHOR, START, europe_reporter, facts, fx_table, gacc_partner, months, series,
-    steady,
+    ANCHOR, START, europe_reporter, facts, fx_table, gacc_partner, months,
+    real_eu_series, series, steady,
 )
 
-FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 OCT, NOV = date(2026, 10, 1), date(2026, 11, 1)
 
 
@@ -724,7 +721,8 @@ def test_one_line_says_both_things_when_last_years_figure_is_also_the_record(mon
     assert by_kind["yoy_sign"].startswith(
         "Above $283.0bn would be a rise on December 2025; below it, a fall.")
     assert by_kind["yoy_sign"].endswith(
-        "A rise would also be the highest December in data held since January 2019")
+        "A rise would also be the highest December in first-release data held "
+        "since January 2019")
 
 
 def test_known_distortions_are_listed_before_the_figures_arrive(month):
@@ -839,25 +837,50 @@ def test_the_method_tab_copy_is_generated_from_the_rules():
 # ---------------------------------------------------------------------------
 
 
+def _europe(footing: str, *, wide: bool = False) -> dict:
+    """The Full briefing's facts for October 2026 in one footing.
+
+    The EU-27 figures are real on both sides: Eurostat's current series as
+    published on 16 December 2026, and the same months as Meridian first
+    stored them. The UK series is synthetic, in sterling. `wide` adds the
+    China, Hong Kong and Macao lines the cards use; the China-only figures
+    stand in for them, which is enough to test the note's arithmetic."""
+    cur_imp, cur_exp = real_eu_series("current")
+    sto_imp, sto_exp = real_eu_series("stored")
+    uk_imp = series(steady(5.2e9, 0.022e9), end=OCT)
+    uk_exp = series(_wavy(2.2e9, 0.1e9), end=OCT)
+    kw = dict(currency="EUR", footing=footing,
+              stored_imports=sto_imp, stored_exports=sto_exp)
+    lines = (europe_reporter("eurostat", "eu27", cur_imp, cur_exp, **kw)
+             + europe_reporter("hmrc", "uk", uk_imp, uk_exp, currency="GBP"))
+    if wide:
+        lines += europe_reporter("eurostat", "eu27", cur_imp, cur_exp,
+                                 scope="cn_hk_mo", **kw)
+    eu = rb.facts_in_memory(lines, OCT, {}, family="eurostat")
+    uk = rb.facts_in_memory(lines, OCT, {}, family="hmrc", first_id=-1000)
+    uk_prev = rb.facts_in_memory(lines, month_add(OCT, -1), {}, family="hmrc",
+                                 first_id=-2000)
+    return {"eu": eu, "uk": uk, "uk_prev": uk_prev, "lines": lines}
+
+
 @pytest.fixture(scope="module")
 def europe():
-    """Eurostat's EU-27 series for China alone as first stored (real figures,
-    January 2019 to October 2026) and a synthetic UK series in sterling."""
-    rows = json.loads((FIXTURES / "eu27_cn_only_monthly_2019_2026.json").read_text())["rows"]
-    by_month = {date.fromisoformat(iso): (imp, exp) for iso, imp, exp in rows}
-    last = max(by_month)
-    assert last == OCT
-    eu_imp = Series([Point(m, v[0], obs_ids=(1,)) for m, v in by_month.items()])
-    eu_exp = Series([Point(m, v[1], obs_ids=(2,)) for m, v in by_month.items()])
-    uk_imp = series(steady(5.2e9, 0.022e9), end=last)
-    uk_exp = series(_wavy(2.2e9, 0.1e9), end=last)
-    lines = (europe_reporter("eurostat", "eu27", eu_imp, eu_exp, currency="EUR")
-             + europe_reporter("hmrc", "uk", uk_imp, uk_exp, currency="GBP"))
-    eu = rb.facts_in_memory(lines, last, {}, family="eurostat")
-    uk = rb.facts_in_memory(lines, last, {}, family="hmrc", first_id=-1000)
-    uk_prev = rb.facts_in_memory(lines, month_add(last, -1), {}, family="hmrc",
-                                 first_id=-2000)
-    return {"eu": eu, "uk": uk, "uk_prev": uk_prev}
+    """Eurostat's current series reaches the month: comparisons are shown."""
+    return _europe("current")
+
+
+@pytest.fixture(scope="module")
+def europe_pending():
+    """A release morning: the month is ingested from Eurostat's monthly
+    file, and Eurostat's current series still stops a month short."""
+    return _europe("pending")
+
+
+@pytest.fixture(scope="module")
+def europe_stored():
+    """No current series has ever been read (the migration is not applied,
+    or every fetch has failed): the stored months alone."""
+    return _europe("stored_withheld")
 
 
 GROUPS = {"anchor": "2026-10-01",
@@ -868,6 +891,10 @@ GROUPS = {"anchor": "2026-10-01",
           "export": [{"group": "Pork", "finding_id": 13,
                       "current": 1.2e9, "prior": 2.0e9, "abs": -0.8e9}]}
 
+EU_IMPORT = "eurostat:eu27:cn_only:import"
+EU_EXPORT = "eurostat:eu27:cn_only:export"
+EU_BALANCE = "eurostat:eu27:cn_only:balance"
+
 
 def test_the_full_briefing_leads_with_the_month_for_china_alone(europe):
     brief = rb.europe_brief(europe["eu"], europe["uk"], groups=GROUPS)
@@ -875,25 +902,99 @@ def test_the_full_briefing_leads_with_the_month_for_china_alone(europe):
     assert [ln["key"] for ln in brief["lines"]] == [
         "total", "balance", "uk", "drivers", "next"]
     by_key = {ln["key"]: ln["text"] for ln in brief["lines"]}
-    # Real figures: Eurostat's first print for October 2026.
+    # Real figures, and the rates Eurostat's own release of 16 December 2026
+    # prints for October: imports up 14.8%, exports down 2.7%.
     assert by_key["total"].startswith(
-        "EU-27 imports from China were €58.5bn in October 2026, up 19.2% on a "
-        "year earlier after 15.8% in September: the highest monthly figure "
-        "since September 2022 (€61.1bn).")
+        "EU-27 imports from China were €58.5bn in October 2026, up 14.8% on a "
+        "year earlier after 12.1% in September: the twelfth consecutive monthly "
+        "rise on a year earlier. Exports to China were €16.3bn, down 2.7% on a "
+        "year earlier after a fall of 0.6% in September")
     # The month first, and the 12-month figure as its context.
-    assert ("Over the 12 months to October 2026 imports were €609.0bn, up 10.0% "
-            "on the 12 months before, and exports €196.3bn, down 0.7%.") in by_key["total"]
+    assert ("Over the 12 months to October 2026 imports were €627.6bn, up 9.8% "
+            "on the 12 months before, and exports €197.3bn, down 0.1%.") in by_key["total"]
     assert by_key["balance"].startswith(
         "The EU-27's goods trade deficit with China was €42.2bn in October "
-        "2026, or €1.36bn a day, up 30.7% on a year earlier: the largest "
-        "monthly deficit in first-release data held since January 2019")
-    assert ("89% of the full-year record deficit of €397.8bn in 2022; the "
-            "remaining 2 months need more than €44.2bn between them to pass "
+        "2026, or €1.36bn a day, up 23.5% on a year earlier: the largest "
+        "monthly deficit in Eurostat's current figures since January 2019, by "
+        "a narrow margin: €42.2bn against €42.0bn in September 2026.")
+    assert ("92% of the full-year record deficit of €397.8bn in 2022; the "
+            "remaining 2 months need more than €30.0bn between them to pass "
             "it") in by_key["balance"]
-    assert "or €1.13bn a day." in by_key["balance"]
+    assert "or €1.18bn a day." in by_key["balance"]
     assert by_key["uk"].startswith("UK imports from China were £")
     assert "the cards below give the slower 12-month figures" in brief["kicker"].lower()
     assert "include Hong Kong and Macao" in brief["kicker"]
+    assert "Eurostat's as published on 16 December 2026" in brief["kicker"]
+    # Nothing is held back and no cards are in play. One note stands: the
+    # month is a first figure set against revised ones, with the measured
+    # size of what Eurostat has done to the twelve months before it.
+    (note,) = brief["notes"]
+    assert (note["key"], note["label"]) == ("first_figure", "First figure")
+    assert note["text"] == (
+        "October 2026 is Eurostat's first figure for the month, and the rates "
+        "above set it against months Eurostat has since revised, as its own "
+        "release does. For the 12 months before (October 2025 to September "
+        "2026), Eurostat's current import figures stand 0.6% to 6.0% above "
+        "what Meridian stored when it first read each month; its export "
+        "figures stand between 0.3% below and 1.5% above. If October 2026's "
+        "imports are raised in the same way, the rise on a year earlier will "
+        "come out larger than 14.8%.")
+    assert note["finding_ids"] == [europe["eu"][EU_IMPORT].fid,
+                                   europe["eu"][EU_EXPORT].fid]
+
+
+def test_the_stored_months_would_have_said_something_else(europe, europe_stored):
+    """The regression this footing exists for. On the months as Meridian
+    first stored them, October 2026 came out up 19.2% with a 'highest since
+    September 2022' that Eurostat's current figures do not support
+    (September 2026, at €58.56bn, is higher). Neither may reach a page."""
+    brief = rb.europe_brief(europe["eu"], europe["uk"], groups=GROUPS)
+    text = " ".join(ln["text"] for ln in brief["lines"])
+    assert "19.2%" not in text and "30.7%" not in text
+    assert "highest monthly figure since September 2022" not in text
+    # They are what the engine computes on the stored months, and they stay
+    # in that finding, out of reach of every sentence builder.
+    f = europe_stored["eu"][EU_IMPORT]
+    assert f.comparisons_ok is False and f.changes == {} and f.notable() == []
+    held = f.withheld_basis
+    assert round(held["changes"]["yoy"]["pct"], 3) == 0.192
+    assert any("the highest monthly figure since September 2022" in x["text"]
+               for x in held["facts"])
+
+
+def test_rates_on_the_current_series_are_the_ones_eurostat_prints(europe):
+    """Eurostat's euro indicators release 6-16122026-ap, China row, October
+    2026: exports 16.3 (-2.7%), imports 58.5 (+14.8%), balance -42.2 against
+    -34.2 in October 2025 (billions of euros)."""
+    imp, exp, bal = (europe["eu"][k] for k in (EU_IMPORT, EU_EXPORT, EU_BALANCE))
+    assert round(imp.yoy["pct"] * 100, 1) == 14.8
+    assert round(exp.yoy["pct"] * 100, 1) == -2.7
+    assert round(imp.value / 1e9, 1) == 58.5 and round(exp.value / 1e9, 1) == 16.3
+    assert round(bal.value / 1e9, 1) == 42.2
+    assert round(bal.yoy["prior_value"] / 1e9, 1) == 34.2
+    for f in (imp, exp, bal):
+        assert f.footing == "current" and f.on_current_series
+        assert f.as_of_words() == "16 December 2026"
+        assert rb.rate_basis_words(f, "computed") == (
+            "computed from Eurostat's figures as published on 16 December 2026")
+
+
+def test_what_meridian_first_stored_is_kept_beside_the_current_figure(europe):
+    fs = europe["eu"][EU_IMPORT].vintage["first_stored"]
+    # October 2025: €49,077,976,992 as first stored, €50,940,776,574 now.
+    assert fs["year_earlier"]["period"] == "2025-10-01"
+    assert fs["year_earlier"]["stored"] == 49077976992
+    assert fs["year_earlier"]["current"] == 50940776574
+    assert round(fs["year_earlier"]["pct"] * 100, 2) == 3.80
+    assert round(fs["stored_yoy_pct"] * 100, 1) == 19.2
+    # The month itself agrees to the euro between the two.
+    assert abs(fs["anchor"]["abs"]) <= 1
+    roll = fs["rolling_12m"]
+    assert (roll["start"], roll["end"]) == ("2025-11-01", "2026-10-01")
+    assert round(roll["stored"] / 1e9, 1) == 609.0
+    assert round(roll["current"] / 1e9, 1) == 627.6
+    assert round(roll["stored_yoy_pct"] * 100, 1) == 10.0
+    assert round(roll["current_yoy_pct"] * 100, 1) == 9.8
 
 
 def test_product_group_drivers_say_that_they_do_not_add_up(europe):
@@ -920,7 +1021,7 @@ def test_two_sources_due_for_the_same_month_share_a_sentence(europe):
         "entered) and from HMRC on 15 January 2027 (its published calendar).")
     assert ("To watch, for the EU-27's goods trade balance with China: the 2026 "
             "total passes the full-year record deficit of €397.8bn in 2022 once "
-            "the remaining 2 months add more than €44.2bn.") in text
+            "the remaining 2 months add more than €30.0bn.") in text
 
 
 def test_a_source_on_another_month_gets_its_own_sentence(europe):
@@ -950,14 +1051,367 @@ def test_the_full_briefing_preview_names_each_sources_month(europe):
     assert uk["source"] == "HMRC" and uk["period_label"] == "October 2026"
     assert uk["expected"][0]["official"] is True
     assert any("one-off shipments" in d for d in uk["distortions"])
-    assert p["distortions"][-1].startswith("First print: Eurostat's first figures")
+    # Each block says what revisions do to its own thresholds.
+    assert p["distortions"][-1] == (
+        "Revisions: the thresholds are measured against Eurostat's figures as "
+        "published on 16 December 2026. Eurostat revises earlier months with "
+        "each release, so a threshold can move before the next figures arrive, "
+        "and the first figure for a month is provisional. For the 12 months "
+        "before (October 2025 to September 2026), Eurostat's current import "
+        "figures stand 0.6% to 6.0% above what Meridian stored when it first "
+        "read each month; its export figures stand between 0.3% below and "
+        "1.5% above.")
+    assert uk["distortions"][-1].startswith(
+        "First stored: HMRC revises earlier months")
+    assert "has not been measured" in uk["distortions"][-1]
     balance = next(r for r in p["lines"] if r["label"] == "EU-27 balance with China")
     assert balance["thresholds"][0]["kind"] == "record_year_remaining"
+    # The rise-or-fall line is measured against November 2025 as Eurostat
+    # now publishes it (€50.3bn), not as first stored (€48.8bn).
+    imports = next(r for r in p["lines"] if r["label"] == "EU-27 imports from China")
+    sign = next(t for t in imports["thresholds"] if t["kind"] == "yoy_sign")
+    assert sign["text"].startswith("Above €50.3bn would be a rise on November 2025")
+    # Where one line says two things, the second names the same figures as
+    # every other threshold of the line: never "data held" beside
+    # "Eurostat's current figures".
+    exports = next(r for r in p["lines"] if r["label"] == "EU-27 exports to China")
+    merged = next(t for t in exports["thresholds"] if t["kind"] == "yoy_sign")["text"]
+    assert merged.endswith("A fall would also be the lowest November in Eurostat's "
+                           "current figures since January 2019")
+    for row in p["lines"]:
+        for t in row["thresholds"]:
+            assert "data held" not in t["text"], t["text"]
 
 
-def test_the_full_briefing_say_and_do_not_say_pair(europe):
-    mirror, record = rb.europe_brief(europe["eu"], europe["uk"])["wording"]
+def test_the_full_briefing_say_and_do_not_say_pairs(europe):
+    mirror, rate, record = rb.europe_brief(europe["eu"], europe["uk"])["wording"]
     assert mirror["say"] == ("EU imports from China were €58.5bn in October, on "
-                             "Eurostat's first figures.")
+                             "Eurostat's figures as published on 16 December 2026.")
     assert mirror["not"] == "China exported €58.5bn to the EU."
+    # The trap the stored months set, shown with the line's own figures.
+    assert rate["say"] == (
+        "EU imports from China were up 14.8% on a year earlier (computed from "
+        "Eurostat's figures as published on 16 December 2026).")
+    assert rate["not"] == "Up 19.2%."
+    # Not the published rate, and not nonsense either: the reason says what
+    # the stored rate is a measure of.
+    assert rate["why"] == (
+        "Eurostat has revised October 2025 up by 3.8% since Meridian first "
+        "stored it. Against the first-stored figure the change comes out at "
+        "19.2%, which is not the rate Eurostat's release gives. It is the rate "
+        "that would result if October 2026 were in time revised by as much.")
     assert record["say"].startswith("The largest since January 2019")
+
+
+def test_no_rate_pair_when_the_stored_months_agree():
+    """Stored and current series identical: there is no trap to show."""
+    imp = series(steady(40e9, 0.1e9), end=OCT)
+    exp = series(steady(15e9, 0.01e9), end=OCT)
+    lines = europe_reporter("eurostat", "eu27", imp, exp, currency="EUR")
+    eu = rb.facts_in_memory(lines, OCT, {}, family="eurostat")
+    mirror, record = rb.europe_brief(eu, {})["wording"]
+    assert mirror["not"].startswith("China exported €")
+    assert record["not"] == "A record."
+    assert "first stored" not in mirror["why"] + record["why"]
+
+
+def test_the_rate_pair_names_each_month_eurostat_has_moved():
+    """Eurostat can have revised the month itself as well as the month a year
+    earlier. The reason names each month that moved, and no other."""
+    current = series(steady(40e9, 0.1e9, **{"2025-10": 44e9, "2026-10": 50e9}), end=OCT)
+    stored = series(steady(40e9, 0.1e9, **{"2025-10": 42e9, "2026-10": 51e9}), end=OCT)
+    exp = series(steady(15e9, 0.01e9), end=OCT)
+    lines = europe_reporter("eurostat", "eu27", current, exp, currency="EUR",
+                            stored_imports=stored)
+    eu = rb.facts_in_memory(lines, OCT, {}, family="eurostat")
+    _, rate, _ = rb.europe_brief(eu, {})["wording"]
+    assert rate["say"].startswith(
+        "EU imports from China were up 13.6% on a year earlier")
+    assert rate["not"] == "Up 21.4%."
+    assert rate["why"] == (
+        "Eurostat has revised October 2025 up by 4.8% and October 2026 down by "
+        "2.0% since Meridian first stored them. Against the first-stored "
+        "figures the change comes out at 21.4%, which is not the rate "
+        "Eurostat's release gives.")
+
+
+def test_the_rate_pair_does_not_explain_a_stored_rate_the_month_itself_moved():
+    """Where Eurostat has moved the month itself, the stored rate is not the
+    rate a like revision would give, and the reason does not say it is."""
+    current = series(steady(40e9, 0.1e9, **{"2026-10": 50e9}), end=OCT)
+    stored = series(steady(40e9, 0.1e9, **{"2026-10": 52e9}), end=OCT)
+    exp = series(steady(15e9, 0.01e9), end=OCT)
+    lines = europe_reporter("eurostat", "eu27", current, exp, currency="EUR",
+                            stored_imports=stored)
+    eu = rb.facts_in_memory(lines, OCT, {}, family="eurostat")
+    _, rate, _ = rb.europe_brief(eu, {})["wording"]
+    assert rate["why"].startswith(
+        "Eurostat has revised October 2026 down by 3.8% since Meridian first "
+        "stored it.")
+    assert "would result" not in rate["why"]
+
+
+# -- the first figure, set against revised ones --------------------------------
+
+
+def _eu_on(current_imports, stored_imports, *, exports=None, stored_exports=None):
+    exp = exports or series(steady(15e9, 0.01e9), end=OCT)
+    lines = europe_reporter("eurostat", "eu27", current_imports, exp,
+                            currency="EUR", stored_imports=stored_imports,
+                            stored_exports=stored_exports)
+    return rb.facts_in_memory(lines, OCT, {}, family="eurostat")
+
+
+def test_no_first_figure_note_when_eurostat_has_not_moved_the_months_before():
+    imp = series(steady(40e9, 0.1e9), end=OCT)
+    eu = _eu_on(imp, None)
+    assert rb.europe_brief(eu, {})["notes"] == []
+    # The measure is still in the finding, and reads as no movement.
+    before = eu[EU_IMPORT].vintage["first_stored"]["twelve_before"]
+    assert (before["months"], before["up"], before["down"]) == (12, 0, 0)
+    assert rb.revision_record_words(eu[EU_IMPORT], eu[EU_EXPORT]) == (
+        "For the 12 months before (October 2025 to September 2026), Eurostat's "
+        "current import figures stand level with what Meridian stored when it "
+        "first read each month; its export figures are unchanged.")
+
+
+def test_no_first_figure_note_for_revisions_under_one_per_cent():
+    current = series(lambda n, m: (40e9 + n * 0.1e9) * 1.004, end=OCT)
+    stored = series(steady(40e9, 0.1e9), end=OCT)
+    eu = _eu_on(current, stored)
+    assert [n["key"] for n in rb.europe_brief(eu, {})["notes"]] == []
+
+
+def test_a_first_figure_note_for_months_revised_down_and_a_falling_rate():
+    """Every month before has been lowered and the month fell on a year
+    earlier: a like revision would make the fall larger."""
+    def cur(n, m):
+        if m == OCT:
+            return 38e9
+        return 40e9 * (0.97 if m >= month_add(OCT, -12) else 1.0)
+    current = series(cur, end=OCT)
+    stored = series(lambda n, m: 38e9 if m == OCT else 40e9, end=OCT)
+    eu = _eu_on(current, stored)
+    (note,) = rb.europe_brief(eu, {})["notes"]
+    assert note["text"] == (
+        "October 2026 is Eurostat's first figure for the month, and the rates "
+        "above set it against months Eurostat has since revised, as its own "
+        "release does. For the 12 months before (October 2025 to September "
+        "2026), Eurostat's current import figures stand 3.0% below what "
+        "Meridian stored when it first read each month; its export figures "
+        "are unchanged. If October 2026's imports are lowered in the same "
+        "way, the fall on a year earlier will come out larger than 2.1%.")
+
+
+def test_a_first_figure_note_makes_no_prediction_when_revisions_go_both_ways():
+    def cur(n, m):
+        k = (OCT.year - m.year) * 12 + OCT.month - m.month
+        if 1 <= k <= 12:
+            return 40e9 * (1.03 if k % 2 else 0.98)
+        return 40e9 if m != OCT else 44e9
+    current = series(cur, end=OCT)
+    stored = series(lambda n, m: 44e9 if m == OCT else 40e9, end=OCT)
+    eu = _eu_on(current, stored)
+    (note,) = rb.europe_brief(eu, {})["notes"]
+    assert ("Eurostat's current import figures stand between 2.0% below and "
+            "3.0% above what Meridian stored") in note["text"]
+    assert " If " not in note["text"]
+
+
+def test_a_first_figure_note_says_so_when_the_month_itself_has_moved():
+    def cur(n, m):
+        if m == OCT:
+            return 44e9 * 1.01
+        return 40e9 * (1.03 if m >= month_add(OCT, -12) else 1.0)
+    current = series(cur, end=OCT)
+    stored = series(lambda n, m: 44e9 if m == OCT else 40e9, end=OCT)
+    eu = _eu_on(current, stored)
+    (note,) = rb.europe_brief(eu, {})["notes"]
+    assert note["text"].startswith(
+        "Eurostat has so far moved its import figure for October 2026 up by "
+        "1.0% since Meridian first stored it, and the rates above set that "
+        "month against months Eurostat has had longer to revise.")
+
+
+@pytest.mark.parametrize("lo, hi, words", [
+    (0.006, 0.060, "0.6% to 6.0% above"),
+    (0.030, 0.030, "3.0% above"),
+    (-0.060, -0.006, "0.6% to 6.0% below"),
+    (-0.030, -0.030, "3.0% below"),
+    (-0.003, 0.015, "between 0.3% below and 1.5% above"),
+    (0.0, 0.015, "up to 1.5% above"),
+    (-0.015, 0.0001, "up to 1.5% below"),
+    (-0.0001, 0.0002, "level with"),
+])
+def test_revision_range_words(lo, hi, words):
+    assert rb._moved_range_words(lo, hi) == words
+
+
+def test_held_back_lines_carry_no_first_figure_note(europe_pending, europe_stored):
+    for e in (europe_pending, europe_stored):
+        notes = rb.europe_brief(e["eu"], e["uk"])["notes"]
+        assert [n["key"] for n in notes] == ["comparisons_withheld"]
+        assert rb.revision_record_words(e["eu"][EU_IMPORT], e["eu"][EU_EXPORT]) is None
+
+
+def test_the_drivers_line_says_its_months_are_as_first_stored(europe):
+    brief = rb.europe_brief(europe["eu"], europe["uk"], groups=GROUPS)
+    drivers = next(ln for ln in brief["lines"] if ln["key"] == "drivers")
+    assert drivers["basis"] == (
+        "12-month totals against the 12 months before, with Hong Kong and "
+        "Macao, each month as Meridian first stored it (Eurostat's later "
+        "revisions are not applied, and their size for product groups has not "
+        "been measured). Watched groups overlap and do not cover all trade, so "
+        "these do not add up to the total change.")
+
+
+# -- comparisons held back ----------------------------------------------------
+
+
+@pytest.mark.parametrize("fixture, reason", [
+    ("europe_pending",
+     "Eurostat's current series, as published on 16 December 2026, reaches "
+     "September 2026 and does not yet include October 2026, so rates, records "
+     "and running totals are held back until it does."),
+    ("europe_stored",
+     "Eurostat has revised earlier months since Meridian stored them (measured "
+     "on 16 December 2026: Eurostat's current figures for EU-27 imports from "
+     "China stood 3% to 6% above the stored ones for 2025 and for January to "
+     "July 2026), and its current series has not been read, so rates, records "
+     "and running totals are held back."),
+])
+def test_held_back_lines_give_the_month_and_nothing_else(fixture, reason, request):
+    e = request.getfixturevalue(fixture)
+    brief = rb.europe_brief(e["eu"], e["uk"], groups=GROUPS)
+    by_key = {ln["key"]: ln for ln in brief["lines"]}
+    assert by_key["total"]["text"] == (
+        "EU-27 imports from China were €58.5bn in October 2026. Exports to "
+        "China were €16.3bn.")
+    assert by_key["balance"]["text"] == (
+        "The EU-27's goods trade deficit with China was €42.2bn in October "
+        "2026, or €1.36bn a day.")
+    # The reason is stated once, in full, with what to do instead.
+    (note,) = brief["notes"]
+    assert note["label"] == "Comparisons held back"
+    assert note["text"] == reason + " Take year-on-year rates from Eurostat's release."
+    assert note["finding_ids"] == [e["eu"][EU_IMPORT].fid]
+    for key in ("total", "balance"):
+        assert by_key[key]["basis"].startswith(
+            "Eurostat, EU-27, trade with China alone (no Hong Kong or Macao), "
+            "in euros, from Eurostat's monthly file. The month's figure only: ")
+    assert "The EU-27 lines give the month's figures only" in brief["caution"]
+    # The UK line and the product groups are not Eurostat headline lines and
+    # are unaffected.
+    assert "on a year earlier" in by_key["uk"]["text"]
+    assert "drivers" in by_key
+    # The next line keeps the due dates and offers no threshold.
+    assert by_key["next"]["text"].startswith("Figures for November 2026 are due")
+    assert "To watch" not in by_key["next"]["text"]
+    # No sentence about the EU-27 carries a percentage, a record or a run.
+    eu_text = by_key["total"]["text"] + by_key["balance"]["text"]
+    for word in ("%", "highest", "largest", "consecutive", "running total",
+                 "12 months"):
+        assert word not in eu_text
+
+
+def test_held_back_wording_points_to_eurostats_own_rate(europe_pending):
+    mirror, rate = rb.europe_brief(europe_pending["eu"], europe_pending["uk"])["wording"]
+    assert mirror["say"].endswith("on Eurostat's first figures.")
+    assert rate["say"] == "The year-on-year rate Eurostat's release gives for the month."
+    assert "older download" in rate["not"]
+    assert "measured on 16 December 2026" in rate["why"]
+
+
+def test_a_held_back_preview_keeps_the_date_and_says_why(europe_pending, europe_stored):
+    p = rb.europe_preview(europe_pending["eu"], europe_pending["uk"])
+    assert p["source"] == "Eurostat" and p["period_label"] == "November 2026"
+    assert p["lines"] == [] and p["distortions"] == [] and p["caution"] == ""
+    assert p["expected"][0]["date_label"] == "15 January 2027"
+    assert p["note"] == (
+        "No thresholds are listed for these lines: a threshold is measured "
+        "against earlier months, and Eurostat's current series does not yet "
+        "include October 2026.")
+    # HMRC's block follows, with its thresholds.
+    (uk,) = p["more"]
+    assert uk["source"] == "HMRC" and uk["lines"]
+    q = rb.europe_preview(europe_stored["eu"], {})
+    assert q["note"].endswith("Eurostat's current series has not been read.")
+    assert q["more"] == []
+
+
+def test_the_gate_is_in_one_place(europe_pending):
+    """Whatever a sentence builder asks a held-back fact for, it gets the
+    month's figure and nothing else."""
+    f = europe_pending["eu"][EU_BALANCE]
+    assert f.footing == "pending" and not f.comparisons_ok and not f.on_current_series
+    assert f.value is not None and f.period == OCT
+    assert f.changes == {} and f.yoy == {} and f.rate() == (None, None)
+    assert f.notable() == [] and f.lead_fact() is None
+    assert f.fact("running_total") is None
+    assert rb.select_thresholds(f) == []
+    assert rb.running_total_sentence(f, always=True) == ""
+    assert rb.rolling_sentence(f) == ""
+    assert rb.base_effect_sentence(f) == ""
+    assert rb._next_block(f) == {"period": "2026-11-01", "months": 1, "shape": "single"}
+    # What was computed is still there for an audit, marked.
+    assert f.withheld_basis["facts"] and f.withheld_basis["changes"]["yoy"]["pct"]
+    assert f.detail["promotion"]["comparisons"] == "withheld"
+    assert cf.qualifies_as_unusual(f.detail) is False
+
+
+def test_the_cards_note_measures_the_gap_on_the_cards_own_scope():
+    e = _europe("current", wide=True)
+    brief = rb.europe_brief(e["eu"], e["uk"])
+    first, note = brief["notes"]           # the lines' own note comes first
+    assert first["label"] == "First figure"
+    assert note["label"] == "The 12-month cards"
+    assert note["text"] == (
+        "The cards below are built on the months as Meridian first stored "
+        "them, not on Eurostat's revised series. For EU-27 trade with China, "
+        "Hong Kong and Macao over the 12 months to October 2026: imports "
+        "€609.0bn on the stored months and €627.6bn on Eurostat's current "
+        "figures (3.1% more); exports €196.3bn on the stored months and "
+        "€197.3bn on Eurostat's current figures (0.5% more); and the goods "
+        "trade deficit €412.7bn on the stored months and €430.3bn on "
+        "Eurostat's current figures (4.3% more). Check a 12-month total from a "
+        "card against Eurostat's current figures before quoting it.")
+    wide = "eurostat:eu27:cn_hk_mo"
+    assert note["finding_ids"] == [e["eu"][f"{wide}:{flow}"].fid
+                                   for flow in ("import", "export", "balance")]
+
+
+def test_the_uk_lines_say_they_are_as_first_stored(europe):
+    brief = rb.europe_brief(europe["eu"], europe["uk"])
+    uk = next(ln for ln in brief["lines"] if ln["key"] == "uk")
+    assert uk["basis"] == (
+        "HMRC, UK trade with China alone, in sterling, each month as Meridian "
+        "first stored it. HMRC's later revisions are not applied and their "
+        "size has not been measured. A single UK month can be moved by one-off "
+        "shipments (gold, aircraft, machinery).")
+    f = europe["uk"]["hmrc:uk:cn_only:import"]
+    assert f.footing == "stored" and f.comparisons_ok
+    assert f.vintage["drift"] == "not_measured"
+    assert rb.rate_basis_words(f, "computed") == (
+        "computed from the figures as Meridian first stored them")
+
+
+def test_the_method_copy_explains_the_footings():
+    text = " ".join(g["body"] for g in rb.method_guides())
+    assert "Each line says what footing its months are on." in text
+    assert "A comparison is held back when its months are not on one footing." in text
+    assert ("October 2026 imports came out up 19.2% on a year earlier; "
+            "Eurostat's release of 16 December 2026 printed 14.8%") in text
+    assert "For EU-27 lines the margin is 1.5%" in text
+    assert "no threshold is listed" in text
+    # The rules are counted in the copy; the count has to match the list.
+    first = rb.method_guides()[0]["body"]
+    assert "Seven rules govern them." in first
+    assert first.count("\n- **") == 7
+    # A release-day rate sets a first figure against revised ones, with the
+    # case that shows what that can be worth, from Eurostat's own pages.
+    assert "a first figure, against months Eurostat has since revised" in text
+    assert ("Eurostat's release of 13 February 2026 gave imports from China in "
+            "December 2025 as €45.2bn, up 10.2%; its series as published on 16 "
+            "December 2026 gives €47.4bn, up 13.8%.") in text
+    assert ("the Full briefing's 12-month cards, product groups and tables are "
+            "still built on each month as first stored") in text

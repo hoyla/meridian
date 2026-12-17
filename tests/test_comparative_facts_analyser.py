@@ -560,3 +560,321 @@ def test_long_id_lists_are_counted_in_the_detail_and_kept_on_the_finding():
     slim = cf._slim_ids(blob)
     assert slim["level"]["obs_ids"] == [] and slim["level"]["obs_count"] == 500
     assert slim["facts"][0]["evidence"][0]["obs_ids"] == [0, 1, 2]
+
+
+# ---------------------------------------------------------------------------
+# Eurostat: what footing the EU-27 lines are on
+# ---------------------------------------------------------------------------
+# The stored months are the 94 real months as Meridian first stored them;
+# the versions of Eurostat's current series are the real figures of 16
+# December 2026 (fixtures/eurostat_current_totals.PROVENANCE.md). On the
+# stored months October 2026 gives imports up 19.2%; Eurostat's release
+# prints 14.8%.
+
+from tests import comext_fixture as cx   # noqa: E402
+import eurostat_current as ec        # noqa: E402
+
+OCT = date(2026, 10, 1)
+SEP = date(2026, 9, 1)
+IMPORTS = "eurostat:eu27:cn_only:import"
+
+
+def _seed_stored_europe(s: Seeder, *, upto: date = OCT) -> dict:
+    """The real first-stored months. Returns {(month, flow): [observation ids]}."""
+    return cx.seed_stored_months(s.conn, upto=upto)
+
+
+def _store_current(rows=None, *, upto=None, stamp=cx.STAMP, listed_to=None) -> dict:
+    out = ec.store(ec.series_url(), cx.response(
+        cx.china(rows or cx.current_rows(), upto=upto), updated=stamp,
+        listed_to=listed_to))
+    assert out["status"] == "stored", out
+    return out
+
+
+def test_without_eurostats_current_series_the_month_stands_and_comparisons_are_withheld(seed):
+    _seed_stored_europe(seed)
+    counts = cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    assert counts["inserted_new"] == 6
+    (f,) = _live(seed.conn, IMPORTS, OCT)
+    d = f["detail"]
+    v = d["vintage"]
+    assert (v["basis"], v["comparisons"]) == ("first_stored", "withheld")
+    assert v["withheld_reason"] == "eurostat_current_series_not_read"
+    assert d["caveat_codes"] == ["first_stored", "comparisons_withheld"]
+    # The month's own figure, and nothing that compares it with another month.
+    assert f["title"] == ("EU-27 imports from China, October 2026: €58.5bn "
+                          "(comparisons withheld)")
+    assert "19.2%" not in f["title"] and "since" not in f["title"]
+    assert f["score"] == 0
+    assert d["promotion"]["comparisons"] == "withheld"
+    assert d["promotion"]["notable_count"] == 0
+    assert cf.qualifies_as_unusual(d) is False
+    # What was computed on the stored months is kept, marked, for audit.
+    assert d["bases"]["EUR"]["changes"]["yoy"]["pct"] == pytest.approx(0.192, abs=5e-4)
+    assert "Computed, and WITHHELD from every page" in f["body"]
+    assert "its current series has not been read" in f["body"]
+
+
+def test_on_eurostats_current_series_the_rate_is_the_one_eurostat_prints(seed):
+    _seed_stored_europe(seed)
+    stored = _store_current()
+    cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    (f,) = _live(seed.conn, IMPORTS, OCT)
+    d = f["detail"]
+    eur = d["bases"]["EUR"]
+    assert eur["level"]["value"] == 58504514971
+    assert eur["changes"]["yoy"]["prior_value"] == 50940776574     # revised October 2025
+    assert eur["changes"]["yoy"]["pct"] == pytest.approx(0.148, abs=5e-4)
+    assert f["title"].startswith(
+        "EU-27 imports from China, October 2026: €58.5bn, up 14.8% on a year earlier")
+    v = d["vintage"]
+    assert (v["basis"], v["comparisons"], v["first_print"]) == ("source_current", "ok", False)
+    assert v["vintage_id"] == stored["vintage_id"]
+    assert v["content_sha256"] == stored["sha256"] and v["dataset"] == "DS-045409"
+    assert (v["as_of"], v["covers_to"]) == ("2026-12-16", "2026-10-01")
+    assert v["label"] == "Eurostat's figures as published on 16 December 2026"
+    assert d["caveat_codes"] == ["eurostat_current_series"]
+    assert d["promotion"]["comparisons"] == "ok"
+    # Beside it, what Meridian first stored, and what that would have said.
+    fs = v["first_stored"]
+    assert (fs["year_earlier"]["stored"], fs["year_earlier"]["current"]) == (
+        49077976992, 50940776574)
+    assert fs["year_earlier"]["pct"] == pytest.approx(0.0380, abs=5e-5)
+    assert fs["stored_yoy_pct"] == pytest.approx(0.192, abs=5e-4)
+    assert fs["anchor"]["abs"] == pytest.approx(0, abs=1)          # October had just been published
+    assert fs["rolling_12m"]["stored"] == pytest.approx(609.0e9, abs=0.05e9)
+    assert fs["rolling_12m"]["current"] == pytest.approx(627.6e9, abs=0.05e9)
+    assert ("Meridian first stored the month a year earlier (October 2025) as €49.1bn; "
+            "Eurostat's current figure is €50.9bn (+3.8%).") in f["body"]
+    assert "A rate computed here can differ" not in f["body"]
+    # And what Eurostat has done to each of the twelve months before: the
+    # measure of what a first figure in this series has gone on to do.
+    before = fs["twelve_before"]
+    assert (before["start"], before["end"], before["months"]) == (
+        "2025-10-01", "2026-09-01", 12)
+    assert (before["up"], before["down"]) == (12, 0)
+    assert before["min_pct"] == pytest.approx(0.0062, abs=5e-5)     # September 2026
+    assert before["max_pct"] == pytest.approx(0.0599, abs=5e-5)     # May 2026
+    assert [m["period"] for m in before["by_month"]][:2] == ["2025-10-01", "2025-11-01"]
+    assert before["by_month"][0]["pct"] == pytest.approx(0.0380, abs=5e-5)
+    assert ("Eurostat's current figures for the 12 months before (October 2025 to "
+            "September 2026) against what Meridian first stored for each: +0.6% to "
+            "+6.0% (12 higher, 0 lower).") in f["body"]
+
+
+def test_a_finding_on_the_current_series_cites_that_versions_rows_and_the_stored_months(seed):
+    stored_ids = _seed_stored_europe(seed)
+    stored = _store_current()
+    cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    (f,) = _live(seed.conn, IMPORTS, OCT)
+    v = f["detail"]["vintage"]
+    with seed.conn.cursor() as cur:
+        cur.execute(
+            """SELECT array_agg(DISTINCT vintage_id), array_agg(DISTINCT flow),
+                      array_agg(DISTINCT partner), count(*),
+                      bool_or(period = %s), bool_or(period = %s)
+                 FROM eurostat_series_vintage_rows WHERE id = ANY(%s)""",
+            (OCT, date(2025, 10, 1), v["row_ids"]))
+        vintages, flows, partners, n, has_anchor, has_prior = cur.fetchone()
+    assert vintages == [stored["vintage_id"]] and flows == ["import"] and partners == ["CN"]
+    assert n == len(v["row_ids"]) and has_anchor and has_prior
+    # The observations on the finding are the stored rows behind the
+    # side-by-side comparison: the month and the month a year earlier.
+    want = set(stored_ids[(OCT, "import")]) | set(stored_ids[(date(2025, 10, 1), "import")])
+    assert set(f["observation_ids"]) == want
+    assert v["first_stored"]["year_earlier"]["obs_ids"] == sorted(
+        stored_ids[(date(2025, 10, 1), "import")])
+    cover = f["detail"]["citation"]
+    assert "as Meridian first stored them" in cover["observation_ids_cover"]
+    assert "vintage.row_ids" in cover["observation_ids_cover"]
+    # The balance cites both flows, in the version's rows and in the stored months.
+    (bal,) = _live(seed.conn, "eurostat:eu27:cn_only:balance", OCT)
+    with seed.conn.cursor() as cur:
+        cur.execute("SELECT array_agg(DISTINCT flow ORDER BY flow) "
+                    "FROM eurostat_series_vintage_rows WHERE id = ANY(%s)",
+                    (bal["detail"]["vintage"]["row_ids"],))
+        assert cur.fetchone()[0] == ["export", "import"]
+    assert set(bal["observation_ids"]) >= want | set(stored_ids[(OCT, "export")])
+
+
+def test_a_series_that_stops_short_of_the_month_holds_that_months_comparisons_back(seed):
+    """A release morning: the monthly file for October is in, Eurostat's
+    data service still ends at September."""
+    _seed_stored_europe(seed)
+    _store_current(upto=SEP, listed_to=date(2026, 12, 1))
+    cf.detect_comparative_facts(anchors=2, families=("eurostat",))
+    (october,) = _live(seed.conn, IMPORTS, OCT)
+    v = october["detail"]["vintage"]
+    assert (v["basis"], v["comparisons"]) == ("source_current", "withheld")
+    assert v["withheld_reason"] == "current_series_does_not_reach_the_month"
+    assert v["covers_to"] == "2026-09-01" and "first_stored" not in v and "row_ids" not in v
+    assert october["detail"]["caveat_codes"] == ["first_stored", "comparisons_withheld"]
+    assert october["title"] == ("EU-27 imports from China, October 2026: €58.5bn "
+                                "(comparisons withheld)")
+    assert ("reaches September 2026 and does not yet include October 2026"
+            in october["body"])
+    # The month's figure is the stored one (a euro off Eurostat's, from the
+    # workbook's rounding), and its stored rows are cited.
+    assert october["detail"]["bases"]["EUR"]["level"]["value"] == cx.stored_rows()[OCT][0]
+    assert october["observation_ids"]
+    # September is inside the series and keeps its comparisons, on Eurostat's figures.
+    (september,) = _live(seed.conn, IMPORTS, SEP)
+    sv = september["detail"]["vintage"]
+    assert (sv["basis"], sv["comparisons"]) == ("source_current", "ok")
+    rows = cx.current_rows()
+    assert september["detail"]["bases"]["EUR"]["changes"]["yoy"]["pct"] == pytest.approx(
+        rows[SEP][0] / rows[date(2025, 9, 1)][0] - 1)
+
+
+def test_a_month_the_service_has_but_meridian_has_not_ingested_is_left_out(seed):
+    """The briefing's month is the latest ingested monthly file. A later
+    month in Eurostat's service does not become the page's month."""
+    _seed_stored_europe(seed, upto=SEP)
+    _store_current()                                # reaches October
+    cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    assert _live(seed.conn, IMPORTS, OCT) == []
+    (september,) = _live(seed.conn, IMPORTS, SEP)
+    assert september["detail"]["vintage"]["comparisons"] == "ok"
+    assert september["detail"]["bases"]["EUR"]["window"]["end"] == "2026-09-01"
+
+
+def _versions(conn, key=IMPORTS, anchor=OCT):
+    with conn.cursor() as cur:
+        cur.execute(
+            """SELECT count(*) FILTER (WHERE superseded_at IS NULL),
+                      count(*) FILTER (WHERE superseded_at IS NOT NULL)
+                 FROM findings
+                WHERE subkind = 'comparative_facts' AND detail->'series'->>'key' = %s
+                  AND detail->'windows'->>'anchor_period' = %s""",
+            (key, anchor.isoformat()))
+        return cur.fetchone()
+
+
+def test_the_series_arriving_makes_a_new_version_and_keeps_the_old_one(seed):
+    _seed_stored_europe(seed)
+    first = cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    assert (first["inserted_new"], first["superseded"]) == (6, 0)
+    _store_current()
+    second = cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    # All six lines move from withheld to shown. (No Hong Kong or Macao rows
+    # are seeded on either side, so the wider scope equals China alone here.)
+    assert second["superseded"] == 6 and second["confirmed_existing"] == 0
+    assert _versions(seed.conn) == (1, 1)
+    with seed.conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+        cur.execute(
+            """SELECT title, detail->'vintage'->>'comparisons' FROM findings
+                WHERE subkind = 'comparative_facts' AND superseded_at IS NOT NULL
+                  AND detail->'series'->>'key' = %s""", (IMPORTS,))
+        old_title, old_state = cur.fetchone()
+    # The withheld version is still there, as it was: nothing is rewritten.
+    assert old_state == "withheld" and old_title.endswith("(comparisons withheld)")
+    again = cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    assert (again["superseded"], again["confirmed_existing"]) == (0, 6)
+
+
+def test_a_republished_series_with_the_same_figures_confirms_and_does_not_churn(seed):
+    _seed_stored_europe(seed)
+    first = _store_current()
+    cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    later = _store_current(stamp="2026-12-18T11:00:00+0100")
+    assert later["vintage_id"] != first["vintage_id"]
+    counts = cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    assert (counts["superseded"], counts["inserted_new"], counts["confirmed_existing"]) == (0, 0, 6)
+    (f,) = _live(seed.conn, IMPORTS, OCT)
+    # The live finding still cites the version it was computed from, whose
+    # rows are still there: every version is kept.
+    assert f["detail"]["vintage"]["vintage_id"] == first["vintage_id"]
+    assert f["detail"]["vintage"]["as_of"] == "2026-12-16"
+
+
+def test_a_revised_earlier_month_makes_a_new_version_of_the_lines_it_feeds(seed):
+    _seed_stored_europe(seed)
+    _store_current()
+    cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    # Eurostat revises March 2026 imports up by 1%. No October figure moves,
+    # but the 12-month total and the running total for the year do.
+    rows = dict(cx.current_rows())
+    march = date(2026, 3, 1)
+    rows[march] = (int(rows[march][0] * 1.01), rows[march][1])
+    revised = _store_current(rows, stamp="2027-01-15T11:00:00+0100")
+    counts = cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    # Imports and the balance, for China alone and for China with Hong Kong
+    # and Macao; the two export lines are confirmed.
+    assert (counts["superseded"], counts["confirmed_existing"]) == (4, 2)
+    (f,) = _live(seed.conn, IMPORTS, OCT)
+    v = f["detail"]["vintage"]
+    assert v["vintage_id"] == revised["vintage_id"] and v["as_of"] == "2027-01-15"
+    assert f["detail"]["bases"]["EUR"]["changes"]["yoy"]["pct"] == pytest.approx(0.148, abs=5e-4)
+    (exports,) = _live(seed.conn, "eurostat:eu27:cn_only:export", OCT)
+    assert exports["detail"]["vintage"]["as_of"] == "2026-12-16"
+    assert _versions(seed.conn) == (1, 1)
+
+
+def test_a_late_file_for_a_stored_month_makes_a_new_version_of_the_comparison(seed):
+    """Stored months do not normally change, but a member state's late file
+    can add rows to one. The finding shows the stored figures beside the
+    current ones, so it is versioned when they change."""
+    ids = _seed_stored_europe(seed)
+    _store_current()
+    cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    (before,) = _live(seed.conn, IMPORTS, OCT)
+    march = date(2026, 3, 1)
+    with seed.conn.cursor() as cur:
+        cur.execute("SELECT release_id, scrape_run_id FROM observations WHERE id = %s",
+                    (ids[(march, "import")][0],))
+        release_id, run_id = cur.fetchone()
+        cur.execute(
+            """INSERT INTO observations
+                      (release_id, scrape_run_id, period_kind, flow, reporter_country,
+                       partner_country, hs_code, value_amount, value_currency, source_row)
+               VALUES (%s, %s, 'monthly', 'import', 'NL', 'CN', '000TOTAL',
+                       1000000000, 'EUR', '{}')""", (release_id, run_id))
+    seed.conn.commit()
+    counts = cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    # Imports and the balance, in both scopes; the export lines are confirmed.
+    assert (counts["superseded"], counts["confirmed_existing"]) == (4, 2)
+    (after,) = _live(seed.conn, IMPORTS, OCT)
+
+    def march_row(f):
+        rows = f["detail"]["vintage"]["first_stored"]["twelve_before"]["by_month"]
+        return next(m for m in rows if m["period"] == "2026-03-01")
+
+    assert march_row(after)["stored"] == march_row(before)["stored"] + 1_000_000_000
+    assert march_row(after)["current"] == march_row(before)["current"]
+    # No figure the page shows has moved: the rate is the same.
+    assert (after["detail"]["bases"]["EUR"]["changes"]["yoy"]["pct"]
+            == before["detail"]["bases"]["EUR"]["changes"]["yoy"]["pct"])
+
+
+def test_the_uk_lines_say_their_months_are_as_first_stored_and_keep_their_comparisons(seed):
+    _seed_europe(seed)
+    cf.detect_comparative_facts(anchors=1, families=("hmrc",))
+    (f,) = _live(seed.conn, "hmrc:uk:cn_only:import", OCT)
+    v = f["detail"]["vintage"]
+    assert (v["basis"], v["comparisons"], v["drift"]) == ("first_stored", "ok", "not_measured")
+    assert "has not been measured" in v["statement"]
+    assert f["detail"]["caveat_codes"][0] == "first_stored"
+    assert "comparisons_withheld" not in f["detail"]["caveat_codes"]
+    assert "A rate computed here can differ from the rate the source prints." in f["body"]
+
+
+def test_gacc_lines_are_first_release_figures(seed):
+    _seed_partner(seed, "Vietnam")
+    cf.detect_comparative_facts(anchors=1, families=("gacc",))
+    (f,) = _live(seed.conn, "gacc:iso:VN:export", END)
+    v = f["detail"]["vintage"]
+    assert (v["basis"], v["comparisons"], v["first_print"]) == ("first_release", "ok", True)
+    assert f["detail"]["caveat_codes"][0] == "first_print"
+
+
+def test_only_the_families_asked_for_are_read(seed, monkeypatch):
+    _seed_stored_europe(seed)
+
+    def boom(*a, **k):
+        raise AssertionError("HMRC's months were read")
+
+    monkeypatch.setattr(cf, "_hmrc_allgoods_totals", boom)
+    monkeypatch.setattr(cf, "load_gacc_lines", boom)
+    counts = cf.detect_comparative_facts(anchors=1, families=("eurostat",))
+    assert counts["lines"] == 6 and counts["inserted_new"] == 6
