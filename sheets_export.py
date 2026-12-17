@@ -1347,7 +1347,8 @@ def build_cover_meta(generated_at=None, snapshot_id: str | None = None) -> dict:
         with _conn() as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT source, MAX(period) FROM releases "
-                "WHERE source IN ('eurostat', 'hmrc', 'gacc') GROUP BY source")
+                "WHERE source IN ('eurostat', 'hmrc', 'gacc') AND "
+                + db.month_arrival_predicate() + " GROUP BY source")
             vin = dict(cur.fetchall())
     except Exception:
         log.exception("cover sheet: vintage query failed; minimal cover")

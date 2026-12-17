@@ -200,7 +200,8 @@ def _next_releases_forecast(limit: int | None = 2) -> list[tuple[str, date]]:
     try:
         import db
         with db.transaction() as conn, conn.cursor() as cur:
-            cur.execute("SELECT source, MAX(period) FROM releases GROUP BY source")
+            cur.execute("SELECT source, MAX(period) FROM releases WHERE "
+                        + db.month_arrival_predicate() + " GROUP BY source")
             latest_by_source = {src: mx for src, mx in cur.fetchall()}
     except Exception:
         log.exception("periodic-run: failed to compute next-release forecast")

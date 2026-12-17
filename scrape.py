@@ -998,17 +998,36 @@ def scrape_hmrc(
 
 
 def _latest_release_period(source: str) -> date | None:
-    """The most recent releases.period for `source`, or None if it has none."""
+    """The most recent month of `source` that has arrived, or None if none
+    has. For GACC a month held only as headline totals (section 1) has not
+    arrived: see db.month_arrival_predicate."""
     with db.transaction() as conn, conn.cursor() as cur:
-        cur.execute("SELECT MAX(period) FROM releases WHERE source = %s", (source,))
+        cur.execute(
+            "SELECT MAX(period) FROM releases WHERE source = %s AND "
+            + db.month_arrival_predicate(), (source,))
         row = cur.fetchone()
     return row[0] if row else None
 
 
 def _count_gacc_releases() -> int:
+    """Every GACC release row, headline totals included: a headline page is
+    new data (the GACC track's quiet refresh picks it up) even though it
+    does not make its month "arrived" (db.month_arrival_predicate)."""
     with db.transaction() as conn, conn.cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM releases WHERE source = 'gacc'")
         return cur.fetchone()[0]
+
+
+def _gacc_headline_only_note() -> str:
+    """A clause for the walk's log line when the newest GACC month is held
+    only as headline totals, else ''. The line reaches the Chat space
+    verbatim, and without this "fetched 2 new releases" beside a page that
+    has not moved on reads as a fault."""
+    month = db.gacc_headline_only_month()
+    if month is None:
+        return ""
+    return (f"; for {month:%Y-%m} only the headline totals table is held so "
+            "far: the by-country table is still to come")
 
 
 def _failed_gacc_runs_since(since: datetime) -> list[str]:
@@ -1303,7 +1322,9 @@ def _probe_gacc(today: date, started: float, *, fast: bool) -> str:
         error = " | ".join(failures)
     elif added > 0:
         result, notes, error = (
-            "new_data", f"fetched {added} new releases" + cn_note, None)
+            "new_data",
+            f"fetched {added} new releases" + _gacc_headline_only_note() + cn_note,
+            None)
     else:
         result, notes, error = (
             "no_change",

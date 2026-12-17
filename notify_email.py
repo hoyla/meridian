@@ -114,7 +114,13 @@ def event_key(period: date) -> str:
 # ---------------------------------------------------------------------------
 
 def _latest_gacc_period(cur) -> date | None:
-    cur.execute("SELECT MAX(period) FROM releases WHERE source = 'gacc'")
+    """The newest GACC month that has arrived. A month held only as headline
+    totals (section 1) has not: the email goes out once per month, and must
+    not be spent on the headline links alone when the by-country table lands
+    minutes later (db.month_arrival_predicate). Once the month has arrived
+    its headline pages are listed with the rest."""
+    cur.execute("SELECT MAX(period) FROM releases WHERE source = 'gacc' AND "
+                + db.month_arrival_predicate())
     row = cur.fetchone()
     return row[0] if row else None
 

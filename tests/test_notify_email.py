@@ -169,6 +169,32 @@ def test_new_month_sends_again(db):
     assert "November 2026" in sender.calls[1][1]
 
 
+def test_a_headline_page_alone_is_not_a_new_month(db):
+    """The email goes out once per GACC month. November's headline totals
+    table (section 1) stored before its by-country table must not spend it:
+    nothing is sent until the month has arrived, and the one email then
+    lists the headline page with the rest."""
+    _insert_release(db, "https://gacc/oct", period=date(2026, 10, 1))
+    sender = Sender()
+    notify_email.notify_gacc_email(recipient=TO, now=NOW, sender=sender)
+    assert len(sender.calls) == 1
+
+    _insert_release(db, "https://gacc/nov-headline", section=1, currency="USD")
+    res = notify_email.notify_gacc_email(recipient=TO, now=NOW, sender=sender)
+    assert res.sent is False and "2026-10 already emailed" in res.reason
+    assert len(sender.calls) == 1
+
+    _insert_release(db, "https://gacc/nov-by-country")
+    res = notify_email.notify_gacc_email(recipient=TO, now=NOW, sender=sender)
+    assert res.sent is True
+    _, subject, body = sender.calls[1]
+    assert "November 2026" in subject
+    assert "https://gacc/nov-headline" in body
+    assert "https://gacc/nov-by-country" in body
+    assert [r[1] for r in _rows(db)] == [
+        "gacc:new_period:2026-10", "gacc:new_period:2026-11"]
+
+
 def test_failure_is_recorded_and_retried(db, monkeypatch):
     import notify
     chat = []

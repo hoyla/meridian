@@ -289,11 +289,15 @@ def compute_status(
         )
         last_new = {row[0]: row[1:] for row in cur.fetchall()}
 
+        # Months that have ARRIVED (db.month_arrival_predicate): a GACC
+        # month held only as headline totals is neither the latest month
+        # nor a filled gap, or a missing by-country table would be hidden.
+        arrived = db.month_arrival_predicate()
         cur.execute(
-            """
+            f"""
             SELECT source, MAX(period)
             FROM releases
-            WHERE source = ANY(%s)
+            WHERE source = ANY(%s) AND {arrived}
             GROUP BY source
             """,
             (source_list,),
@@ -301,8 +305,8 @@ def compute_status(
         latest_release = {row[0]: row[1] for row in cur.fetchall()}
 
         cur.execute(
-            "SELECT source, period FROM releases WHERE source = ANY(%s) "
-            "ORDER BY source, period",
+            f"SELECT source, period FROM releases WHERE source = ANY(%s) "
+            f"AND {arrived} ORDER BY source, period",
             (source_list,),
         )
         periods_by_source: dict[str, list[date]] = {}

@@ -3634,7 +3634,8 @@ def build_report(
         # Per-source data vintage for the Briefing tab's identity strip (the
         # masthead no longer claims a single "Data to X" — see render).
         cur.execute(
-            "SELECT source, MAX(period) FROM releases GROUP BY source")
+            "SELECT source, MAX(period) FROM releases WHERE "
+            + db.month_arrival_predicate() + " GROUP BY source")
         _latest_by_source = dict(cur.fetchall())
         source_vintages = {
             "eurostat": _latest_by_source.get("eurostat"),

@@ -955,6 +955,9 @@ def _log_mirror_gap_staleness() -> None:
     raises; never blocks the analyser. Editorial intent: surface the state,
     let the journalist decide."""
     with _conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+        # GACC's newest month leaves out one held only as headline totals
+        # (section 1): a mirror gap needs the by-country table, so that
+        # month cannot make the gaps stale (db.month_arrival_predicate).
         cur.execute(
             """
             SELECT
@@ -966,7 +969,8 @@ def _log_mirror_gap_staleness() -> None:
                 )
               ) AS latest_mirror_gap_period,
               (SELECT MAX(period) FROM releases WHERE source = 'eurostat') AS latest_eurostat_period,
-              (SELECT MAX(period) FROM releases WHERE source = 'gacc')     AS latest_gacc_period
+              (SELECT MAX(period) FROM releases
+                WHERE source = 'gacc' AND section_number IS DISTINCT FROM 1) AS latest_gacc_period
             """
         )
         row = cur.fetchone()

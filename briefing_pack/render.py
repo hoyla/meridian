@@ -123,10 +123,17 @@ def latest_gacc_period() -> date | None:
     whether a new GACC reference month has arrived. Period-based, not
     release-based: GACC publishes the same period twice (CNY then USD), and
     the page must fire once per month, not twice (design doc § brief_runs
-    mechanics)."""
+    mechanics).
+
+    A month held only as headline totals (section 1, parsed since
+    2026-12-16) has not arrived: the page is built from the by-country
+    table, so a headline page stored first must not fire the new-period
+    path (db.month_arrival_predicate). It does take the quiet-refresh path,
+    through `latest_gacc_release_seen_at`, which reads every section."""
     with _conn() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT MAX(period) FROM releases WHERE source = 'gacc'"
+            "SELECT MAX(period) FROM releases WHERE source = 'gacc' AND "
+            + db.month_arrival_predicate()
         )
         row = cur.fetchone()
         return row[0] if row else None

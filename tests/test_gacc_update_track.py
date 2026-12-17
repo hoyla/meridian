@@ -180,6 +180,52 @@ def test_second_currency_release_takes_quiet_refresh_path(
     assert len(_gacc_brief_rows(test_db_url)) == 2
 
 
+def _seed_gacc_headline(test_db_url, period: date, currency: str = "USD") -> None:
+    """One headline-totals release row (section 1), first seen now."""
+    with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO releases (source, period, source_url, currency, "
+            "section_number, release_kind) "
+            "VALUES ('gacc', %s, %s, %s, 1, 'preliminary')",
+            (period, f"https://example.invalid/gacc/{period:%Y%m}/s1/{currency}",
+             currency),
+        )
+
+
+def test_a_headline_page_ahead_of_the_by_country_table_is_a_quiet_refresh(
+    fresh_db, test_db_url,
+):
+    """GACC's headline totals table (section 1) for a new month, stored
+    before that month's by-country table. The page is built from the
+    by-country table, so this is not a new month: the track rebuilds the
+    month already published, quietly and without paying for new takes, and
+    fires the new-period path when the by-country table arrives."""
+    _seed_gacc_release(test_db_url, date(2026, 6, 1), currency="CNY")
+    first = periodic.run_gacc_update()
+    assert first.action_taken is True and first.refresh is False
+
+    _seed_gacc_headline(test_db_url, date(2026, 7, 1))
+    assert briefing_pack.latest_gacc_period() == date(2026, 6, 1)
+
+    second = periodic.run_gacc_update()
+    assert second.action_taken is True and second.refresh is True
+    assert second.data_period == date(2026, 6, 1)
+    assert "refreshed already-published GACC period 2026-06-01" in second.reason
+    assert fresh_db[-1]["generate_gacc_takes"] is False
+    assert _gacc_brief_rows(test_db_url)[-1][0] == date(2026, 6, 1)
+
+    # Nothing further until the by-country table is in.
+    assert periodic.run_gacc_update().action_taken is False
+
+    _seed_gacc_release(test_db_url, date(2026, 7, 1), currency="CNY")
+    third = periodic.run_gacc_update()
+    assert third.action_taken is True and third.refresh is False
+    assert third.data_period == date(2026, 7, 1)
+    assert "new GACC period" in third.reason
+    assert fresh_db[-1]["generate_gacc_takes"] is True
+    assert _gacc_brief_rows(test_db_url)[-1][0] == date(2026, 7, 1)
+
+
 def test_main_track_rows_do_not_block_gacc_track(fresh_db, test_db_url):
     """A main-track row at the SAME data_period as the GACC month must not
     make the GACC track think it already published (the reverse of the

@@ -158,6 +158,53 @@ def gacc_release_exists(section_number: int, period: "date", currency: str) -> b
         return cur.fetchone() is not None
 
 
+def month_arrival_predicate(alias: str = "") -> str:
+    """SQL predicate on `releases`: rows that count towards "this source's
+    month has arrived". `alias` is the table alias, without the dot.
+
+    Several parts of the system take the newest month in `releases` as the
+    sign that a month has arrived: the release-day poller's cadence and its
+    overdue alert, the GACC page's trigger, the reporter email, the
+    source-status table. For GACC that meant "a by-country or commodity
+    table for the month is held", because those were the only tables with a
+    parser. Since 2026-12-16 the headline totals table (section 1) is parsed
+    too, and it must not count: the GACC page is built from the by-country
+    table. If a headline page stored a few minutes before the by-country
+    table moved the newest month on, the poller would stop polling for the
+    month, the reporter email would go out with the headline links alone,
+    and the by-country table would be logged against the month after.
+
+    So a GACC month arrives exactly when it did before the headline table
+    was parsed. Headline pages are still new releases: a walk that stores
+    one reports new data, and the GACC track's quiet refresh rebuilds the
+    page with it (briefing_pack.latest_gacc_release_seen_at reads every
+    section). See dev_notes/2026-12-16-comparative-facts-and-published-
+    figures.md, "When a GACC month has arrived"."""
+    a = f"{alias}." if alias else ""
+    return f"({a}source <> 'gacc' OR {a}section_number IS DISTINCT FROM 1)"
+
+
+def gacc_headline_only_month() -> "date | None":
+    """The newest GACC month for which only the headline totals table
+    (section 1) is held, when it is newer than every month that has arrived
+    (see `month_arrival_predicate`); else None. Used to say so in the run
+    log: the month is not treated as arrived, and a reader of the log
+    should know why new releases did not produce a new page."""
+    with transaction() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT MAX(period) FILTER (WHERE section_number = 1),
+                   MAX(period) FILTER (WHERE section_number IS DISTINCT FROM 1)
+              FROM releases
+             WHERE source = 'gacc'
+            """
+        )
+        headline, other = cur.fetchone()
+    if headline is not None and (other is None or headline > other):
+        return headline
+    return None
+
+
 def save_snapshot(run_id: int, response: FetchResult) -> int:
     with transaction() as conn, conn.cursor() as cur:
         cur.execute(
