@@ -120,8 +120,8 @@ answered when this was written. Twelve follow-ons are in
 [`roadmap.md`](roadmap.md), first among them re-reading Eurostat months for
 the cards and product groups, and measuring HMRC's drift.
 
-**Where:** commits `6b72850` onwards on the branch
-`claude/project-thread-tgb1dx`. Ten new test files.
+**Where:** PR #190 (commits `6b72850` onwards on the branch
+`claude/project-thread-tgb1dx`). Ten new test files.
 
 ---
 
