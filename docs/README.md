@@ -4,7 +4,7 @@ Reader-facing documentation for **Meridian**. For developer-internal
 notes (current roadmap, historical record, dated analysis artefacts)
 see [`../dev_notes/`](../dev_notes/).
 
-## The four docs
+## The five docs
 
 - **[glossary.md](glossary.md)** — alphabetical reference for every
   unfamiliar term. Three sections: economic & data terms,
@@ -22,6 +22,11 @@ see [`../dev_notes/`](../dev_notes/).
 - **[editorial-sources.md](editorial-sources.md)** — the journalism
   the tool serves. Articles, journalists, analytical sources that
   shaped its design.
+- **[coverage-ledger.md](coverage-ledger.md)** — how the coverage
+  ledger is kept. After each release, the facts that news
+  organisations and the statistical offices published are logged and
+  scored against the page a reporter could see, then reviewed by
+  class of story. The rows are in `reference/coverage_ledger/`.
 
 ## Reading paths by goal
 
@@ -57,6 +62,10 @@ then the section for your goal: `Three-layer data flow` for adding an
 analyser, `Storage layout` for schema extensions, `External
 dependencies` for new sources. Then look at the closest existing
 analyser in `anomalies.py` for the implementation pattern.
+
+**"A release has just come out and I'm logging how it was covered."**
+[coverage-ledger.md](coverage-ledger.md) — what to log, how to score
+it, the two commands that check and summarise the ledger.
 
 **"I hit a term I don't recognise."**
 [glossary.md](glossary.md).
