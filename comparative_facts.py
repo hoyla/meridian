@@ -66,9 +66,11 @@ SOURCE_URL = "analysis://comparative_facts/v1"
 # ---------------------------------------------------------------------------
 # Thresholds. Each is a storage or promotion rule, not a statistical test.
 # They were set from the Eurostat and HMRC series in the bundle of
-# 16 December 2026 and are NOT yet calibrated on GACC partner series: run
+# 16 December 2026, then counted against the GACC partner series in
+# production on the same day (read-only). Those counts changed the wording
+# rules and what the page says about its lists, not these values. Run
 # `python scrape.py --analyse comparative-facts --facts-dry-run` to count
-# what they produce before changing them (dev note, "Calibration").
+# what they produce before changing one (dev note, "Calibration").
 # ---------------------------------------------------------------------------
 
 # An all-months extreme ("highest since ...") is stored once the figure is the
@@ -1801,7 +1803,11 @@ def inputs_digest(bases: dict[str, "Series"], anchor: date) -> str:
 # Promotion: a line reaches the "unusual this month" list on a page only when
 # the partner's trade is above this floor (twelve months of exports plus
 # imports, in euros at ECB monthly averages). Carried over from the previous
-# standout rule; NOT yet calibrated on GACC partner series.
+# standout rule. In production, with this floor, between 0 and 27 partner
+# lines qualified in a month over the 24 months to November 2026. The page
+# states the count and folds the rest; whether a higher floor would serve
+# better is an editorial question, and `--brief-dry-run` prints the list's
+# length under other floors and spans to inform it (dev note, "Calibration").
 VALUE_FLOOR_EUR_12M = 10e9
 
 # Lines with a fixed place at the top of a page, whatever they did.

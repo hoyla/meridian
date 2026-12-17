@@ -10,6 +10,109 @@ to understand how the project got here.
 
 ---
 
+## 2026-12-16/17 — Comparative facts, GACC's published figures first, and Eurostat's revisions
+
+**What prompted it.** A review dated 15 December 2026 ("Meridian: improving
+story-finding and presentation for reporters") set three official releases
+beside the coverage they received and what Meridian showed for the same
+months: GACC's figures for November 2026 (published 8 December 2026),
+Eurostat's for September 2026 and HMRC's for October 2026. The numbers held
+up against every source checked. The pages led with a different kind of fact
+from the kind reporters publish: growth rates in euros, where wire copy led
+with GACC's dollar levels, records and balances. Nothing computed a record,
+a run or a rank, and GACC's headline table had been stored since the scraper
+began and never parsed. Luke approved the review's six "Now" recommendations
+on 2026-12-16.
+
+**What was built.** The full account, with evidence and thresholds, is
+[`2026-12-16-comparative-facts-and-published-figures.md`](2026-12-16-comparative-facts-and-published-figures.md).
+
+- **GACC's headline table (section 1)** is parsed, with GACC's printed rates
+  kept beside each value, a floor check on the table's two arithmetic
+  identities, and a replay (`--gacc-replay-snapshots`) that reads the history
+  back from the stored pages with no request to GACC. Old publication dates
+  printed month-first are now read month-first.
+- **Comparative facts** (`comparative_facts.py`, subkind `comparative_facts`):
+  one finding per monthly line per month, for every GACC partner in dollars
+  and yuan, EU-27 trade with China in euros and UK trade with China in
+  sterling. Records, runs, same-month records, counts above a round number,
+  the running total against the record year, two-year changes, and the
+  thresholds the next figure would have to pass. Each claim states its window
+  and currency and cites the rows it rests on.
+- **Both tabs** open with the release in five lines, read from those findings
+  (`release_brief.py`). The GACC page leads its cards with GACC's published
+  dollar figure, gives fixed places to the world, EU, UK and US lines, ranks
+  the rest by money and rarity, and carries a release preview. The
+  machine-drafted leads are kept, folded, below the computed blocks. The
+  rules are printed on the Method tab from the constants that apply them.
+- **The coverage ledger** (`reference/coverage_ledger/`,
+  [`docs/coverage-ledger.md`](../docs/coverage-ledger.md)): 41 facts from 19
+  stories and releases, scored against the pages a reporter could see at the
+  time. First result, against pages built before this work: 1 yes, 10 partly,
+  27 no, 3 not scored.
+
+**Two rulings of 2026-07-05 reversed**, both in the GACC page design note:
+levels as headline faces ("growth rates carry the page; levels ... never as
+headline faces") and euro equivalents first. The published currency now comes
+first and the euro conversion second, with the conversion path stated. The
+China-perspective framing, the scope ruling, the two-track supersession, "no
+per-day face" and the single-period ruling of 2026-07-15 all stand.
+
+**What the data changed.** Two things the review had not anticipated.
+
+1. **Eurostat's revisions.** Meridian reads each Eurostat month once.
+   Measured on 2026-12-16 against Eurostat's Comext data service, Eurostat's
+   current figures for EU-27 imports from China stood 3% to 6% above the
+   stored ones for 2025 and for January to July 2026, about 1% above for
+   2024, under 1% for 2023 and equal for 2019 to 2022. A year-on-year rate
+   from two stored months was therefore wrong for recent months: for October
+   2026 the stored months gave imports up 19.2% where Eurostat's release of
+   16 December 2026 printed 14.8%. The EU-27 headline lines are now computed
+   on Eurostat's current series, which the periodic run reads on a guarded
+   schedule and keeps as a dated version each time it changes
+   (`eurostat_current.py`, `eurostat_series_vintages`); fed that series the
+   engine reproduces Eurostat's printed rates exactly. Where the current series has not been
+   read or does not reach the month, the lines give the month's figure and no
+   comparison. A second effect is stated on the page and not corrected: a
+   release-day rate sets a first figure against revised months. Eurostat's
+   release of 13 February 2026 gave December 2025 imports from China up
+   10.2%; its series as published on 16 December 2026 gives 13.8%. The cause
+   of the revisions is not established. The 12-month cards, product groups,
+   tables and workbook still use months as first stored. The review ranked
+   re-reading Eurostat months "Next"; it decided whether the Full briefing's
+   new lines could be published at all.
+2. **When a GACC month has arrived.** Storing headline pages creates
+   `releases` rows, and eight places read the newest GACC month in `releases`
+   as the sign that a month has arrived. A headline page stored minutes
+   before the by-country table would have ended the release-day poller's
+   watch, sent the reporter email with the headline links alone and logged
+   the by-country table under the following month. Found on 2026-12-17 by
+   reading the callers, not from a failure. One rule,
+   `db.month_arrival_predicate()`, now keeps the meaning from before the
+   headline table was parsed.
+
+**The read-only production check.** With Luke's approval on 2026-12-16 the
+dry runs were run three times against the production database from a
+temporary clone, on connections that Postgres confirmed read-only
+(`scripts/readonly_dry_run.sh`). Nothing was written. They found six faults
+that the test data had not shown, among them a January-February 2023 page
+shape, a record that beat the previous one by a margin too small to print,
+and five 2019 partner spellings. One inventory query ran for 25 minutes and
+was cancelled by hand; every inventory statement now has a 60-second
+timeout. Writing the tests afterwards found seven more faults.
+
+**Not done.** Deployment is by hand: three migrations, the replay and the
+first read of the current series, in the order given in the dev note. A
+decision on whether to keep the per-run read was asked on 2026-12-16 and not
+answered when this was written. Twelve follow-ons are in
+[`roadmap.md`](roadmap.md), first among them re-reading Eurostat months for
+the cards and product groups, and measuring HMRC's drift.
+
+**Where:** commits `6b72850` to `c0db663` and the documentation commit that
+added this entry. Ten new test files.
+
+---
+
 ## 2026-07-15 — Single-period surfaces: the ruling, three PRs, and a validated bet
 
 The densest shipping day since 2026-07-05, and it started with a broken

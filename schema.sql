@@ -954,7 +954,7 @@ INSERT INTO caveats (code, summary, detail, applies_to) VALUES
    'The finding holds the month''s figure, but its rate, records, runs and running totals are shown on no page, because the earlier months they would be compared with are not on the same footing as the month itself: either Eurostat''s current series has not been read, or it had not yet been updated with this month when the finding was computed. The comparisons computed on the stored months are kept in the finding for audit and marked as withheld. Editorial implication: take year-on-year rates from Eurostat''s release until the current series has been read.',
    ARRAY['comparative_facts']),
   ('gacc_eu_series_starts_2020_03',
-   'GACC''s EU series is read from March 2020, the first month without the UK',
+   'GACC''s EU series is read from March 2020, the first month published on its own after the UK left it',
    'GACC states: ''From February 1, 2020, the EU trade value does not include UK data, with adjustment made in year-on-year data thereof.'' Its 2019 EU rows include the UK, and the combined January-February 2020 figure straddles the change. The comparative-facts series for the EU therefore starts in March 2020 and full-year totals start in 2021. Editorial implication: ''the highest in data held'' for China''s trade with the EU means since March 2020, not since 2019.',
    ARRAY['comparative_facts']),
   ('uk_single_month_lumpy',

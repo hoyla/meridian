@@ -475,10 +475,11 @@ _CAVEAT_GLOSSARY: dict[str, str] = {
         "it has."
     ),
     "gacc_eu_series_starts_2020_03": (
-        "GACC's EU figures included the UK until January 2020. The series "
-        "used here starts in March 2020, the first month that is cleanly "
-        "EU-27, so 'the highest in data held' means since March 2020 and "
-        "full-year totals start in 2021."
+        "GACC's EU figures included the UK until January 2020, and January "
+        "and February 2020 were published as one combined figure. The "
+        "series used here starts in March 2020, the first month published "
+        "on its own after the change, so 'the highest in data held' means "
+        "since March 2020 and full-year totals start in 2021."
     ),
     "uk_single_month_lumpy": (
         "A single month of UK trade with China can be moved by one-off "
