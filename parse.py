@@ -134,13 +134,43 @@ def _infer_section_from_description(description: str) -> int:
     return 1
 
 
+# --- Section 1: headline totals ("China's Total Export & Import Values") ------
+# Parsed since 2026-12-16 (dev_notes/2026-12-16-comparative-facts-and-
+# published-figures.md). Section 1 is also `_infer_section_from_description`'s
+# catch-all for titles with no "(N)" prefix, so the description is confirmed
+# before a table is read as the headline totals.
+_SECTION1_TOTALS_DESCRIPTION_RE = re.compile(
+    r"^china['\u2019`]?s\s+total\s+export\s*(?:&|and)\s*import\s+values?$",
+    re.IGNORECASE,
+)
+
+# Section-1 pages denominate dollar totals in "USD 100 Million", not the
+# "USD1 Million" of the by-country and commodity tables (observed on the
+# June 2019, January-February 2024 and November 2026 pages).
+_SECTION1_CANONICAL_UNIT = {"CNY": "CNY 100 Million", "USD": "USD 100 Million"}
+
+
+def is_section1_totals_description(description: str | None) -> bool:
+    """True when a title's description names GACC's headline-totals table."""
+    if not description:
+        return False
+    d = re.sub(r"\s+", " ", description.replace("\xa0", " ")).strip()
+    return _SECTION1_TOTALS_DESCRIPTION_RE.match(d) is not None
+
+
+def _unit_key(unit: str) -> str:
+    """Spacing- and case-insensitive key for comparing printed unit strings
+    ("USD100 Million" and "USD 100 Million" are the same unit)."""
+    return re.sub(r"\s+", "", unit.replace("\xa0", " ")).lower()
+
+
 class ParsedObservation(TypedDict, total=False):
     section_number: int
     period: str             # ISO date for the period anchor (first of month)
-    period_kind: str        # 'monthly' | 'ytd'
+    period_kind: str        # 'monthly' | 'ytd' | 'cumulative_jan_feb'
     currency: str           # 'CNY' | 'USD'
     unit: str | None        # e.g. 'CNY 100 Million'
-    flow: str               # 'export' | 'import' | 'total'
+    flow: str               # 'export' | 'import' | 'total' | 'balance' (section 1 only)
     partner_country: str | None
     partner_label_raw: str | None
     partner_indent: int | None
@@ -173,6 +203,12 @@ class ReleaseMetadata:
     # natural-key on `releases` doesn't collide with a hypothetical
     # separate-Feb release for the same year.
     is_jan_feb_combined: bool = False
+    # The text after "Unit:" exactly as the page prints it, before any
+    # canonicalisation into `unit` (principle 3: the normalised value sits
+    # beside the original, never replaces it). None when the page prints no
+    # unit row. Not a `releases` column; the section-1 parser copies it into
+    # each observation's source_row.
+    unit_printed: str | None = None
 
 
 @dataclass
@@ -203,6 +239,8 @@ def parse_html(
         soup, url,
         expected_currency=expected_currency, expected_period=expected_period,
     )
+    if meta.section_number == 1:
+        return ParseResult(metadata=meta, observations=_parse_section_1_totals(soup, meta))
     if meta.section_number == 4:
         return ParseResult(metadata=meta, observations=_parse_section_4_by_country(soup, meta))
     if meta.section_number in (5, 6):
@@ -270,9 +308,21 @@ def extract_metadata(
     pub_date_el = soup.find("div", class_="atcl-date")
     if pub_date_el:
         raw = pub_date_el.get_text(strip=True)
-        # Modern releases use YYYY/MM/DD; 2018-era historical releases use
-        # DD/MM/YYYY. Try both before warning.
-        for fmt in ("%Y/%m/%d", "%d/%m/%Y"):
+        # Modern releases use YYYY/MM/DD. Pages published up to early 2020
+        # use MM/DD/YYYY (US order), not DD/MM/YYYY as this parser assumed
+        # until 2026-12-16. The evidence is the pages whose second field
+        # exceeds 12, or whose date is known independently:
+        #   "01/14/2020" — December 2019 totals (GACC released them on
+        #                  14 January 2020; there is no month 14)
+        #   "07/23/2019", "03/15/2019" — June / January 2019 tables
+        #   "07/12/2019" — June 2019 totals, released 12 July 2019
+        #   "06/10/2019" — May 2019 major exports, released 10 June 2019
+        #   "03/07/2020" — Jan–Feb 2020 totals, released 7 March 2020
+        #   "03/08/2018" — Jan 2018 by-country, released 8 March 2018
+        # Reading these day-first gave a wrong date whenever the day was 12
+        # or less (12 July read as 7 December) and no date otherwise.
+        # See dev_notes/2026-12-16-comparative-facts-and-published-figures.md.
+        for fmt in ("%Y/%m/%d", "%m/%d/%Y"):
             try:
                 pub_date = datetime.strptime(raw, fmt).date()
                 break
@@ -289,6 +339,7 @@ def extract_metadata(
         if text.startswith("Unit:"):
             unit = text[len("Unit:"):].strip()
             break
+    unit_printed = unit
 
     excel_url: str | None = None
     rct = soup.find("div", class_="atcl-rct")
@@ -357,12 +408,13 @@ def extract_metadata(
     # canonical units exactly ("CNY 100 Million" / "USD1 Million", verified
     # across the 2019–2026 fixtures). Section-1 "Total Values" pages
     # legitimately denominate USD headline totals in "USD 100 Million"
-    # (亿美元), not "USD1 Million"; applying the canonical unit to them
-    # mis-fired a "self-inconsistent" currency conflict (the title and Unit
-    # row actually AGREE on currency — only the scale differs) on a page we
-    # never ingest. Sections 1/2/3 fall through to the NotImplementedError
-    # no_parser path in parse_html, so a scale mislabel on an un-ingested
-    # section cannot corrupt anything.
+    # (亿美元), not "USD1 Million"; applying the section-4 canonical unit to
+    # them mis-fired a "self-inconsistent" currency conflict (the title and
+    # Unit row actually AGREE on currency — only the scale differs). Section
+    # 1 has been ingested since 2026-12-16 and carries its own canonical pair
+    # in the branch below. Sections 2/3 still fall through to the
+    # NotImplementedError no_parser path in parse_html, so a scale mislabel
+    # on an un-ingested section cannot corrupt anything.
     # See dev_notes/2026-07-08-gacc-section1-usd-floor-false-positive.md.
     if section in (4, 5, 6):
         _CANONICAL_GACC_UNIT = {"CNY": "CNY 100 Million", "USD": "USD1 Million"}
@@ -380,6 +432,27 @@ def extract_metadata(
                     section=section, period=period, currency=currency,
                 )
             unit = canonical_unit
+    elif section == 1 and is_section1_totals_description(description):
+        # Section 1 (headline totals) has its own canonical pair: dollars are
+        # printed in "USD 100 Million". Only spacing is normalised here
+        # ("USD100 Million" is accepted as the same unit). A unit row naming a
+        # different currency or scale is the release-184 shape on this table
+        # and is refused the same way, through CurrencyUnitMismatch. A page
+        # with NO unit row keeps unit=None: unlike sections 4-6 nothing is
+        # assumed, and _parse_section_1_totals then declines to emit values
+        # whose scale the page does not state.
+        canonical_unit = _SECTION1_CANONICAL_UNIT.get(currency)
+        if canonical_unit is not None and unit is not None:
+            if _unit_key(unit) != _unit_key(canonical_unit):
+                raise CurrencyUnitMismatch(
+                    f"GACC page {url} self-inconsistent: title declares "
+                    f"currency {currency!r} but the page's Unit: row reads "
+                    f"{unit!r}; the headline-totals table is expected in "
+                    f"{canonical_unit!r}. Refusing to ingest cell values "
+                    f"whose currency or scale the page states differently.",
+                    section=section, period=period, currency=currency,
+                )
+            unit = canonical_unit
 
     return ReleaseMetadata(
         section_number=section,
@@ -392,6 +465,7 @@ def extract_metadata(
         source_url=url,
         title=title,
         is_jan_feb_combined=is_jan_feb_combined,
+        unit_printed=unit_printed,
     )
 
 
@@ -419,6 +493,16 @@ def _parse_number(raw: str) -> float | None:
     return float(s)  # raises ValueError on non-numeric — used to detect header rows
 
 
+def _parse_number_or_none(raw: str) -> float | None:
+    """`_parse_number` for cells that are context, not values (GACC's printed
+    growth rates): an unreadable cell becomes None instead of raising, so a
+    malformed rate never costs the row its values."""
+    try:
+        return _parse_number(raw)
+    except ValueError:
+        return None
+
+
 def _parse_section_4_by_country(soup: BeautifulSoup, meta: ReleaseMetadata) -> list[ParsedObservation]:
     """Section 4: 'China's Total Export & Import Values by Country/Region'.
 
@@ -427,7 +511,17 @@ def _parse_section_4_by_country(soup: BeautifulSoup, meta: ReleaseMetadata) -> l
       1,2: Export & Import — month, YTD-1-to-N
       3,4: Export         — month, YTD-1-to-N
       5,6: Import         — month, YTD-1-to-N
-      7,8,9: YoY% for E&I, Export, Import (computed downstream from history)
+      7,8,9: GACC's printed year-on-year rates for E&I, Export, Import. They
+             refer to the CUMULATIVE 1-to-N column, not the month (header:
+             "1-to-N Total Year-on-Year (±%)"). Kept in source_row only, never
+             as observations: the analysers compute their own rates from
+             stored values and show the printed one beside them. GACC prints
+             no single-month rate by partner.
+
+    The printed rates were added to source_row on 2026-12-16. Rows stored
+    before then do not carry them (stored observation rows are never
+    rewritten), so the printed-rate history starts with the first release
+    ingested after that date.
     """
     container = soup.find("div", class_="atcl-cnt")
     if container is None:
@@ -475,11 +569,15 @@ def _parse_section_4_by_country(soup: BeautifulSoup, meta: ReleaseMetadata) -> l
                 vals = [_parse_number(cells[i].get_text()) for i in (1, 2, 3)]
             except ValueError:
                 continue
+            rates = [_parse_number_or_none(cells[i].get_text()) for i in (4, 5, 6)]
             source_row = {
                 "raw_label": raw_label,
                 "cumulative_total": vals[0],
                 "cumulative_export": vals[1],
                 "cumulative_import": vals[2],
+                "published_cumulative_yoy_total_pct": rates[0],
+                "published_cumulative_yoy_export_pct": rates[1],
+                "published_cumulative_yoy_import_pct": rates[2],
             }
             for (flow, _idx), v in zip(flow_value_idx, vals):
                 if v is None:
@@ -508,6 +606,7 @@ def _parse_section_4_by_country(soup: BeautifulSoup, meta: ReleaseMetadata) -> l
             # Header row whose value cells aren't numeric — skip.
             continue
 
+        rates = [_parse_number_or_none(cells[i].get_text()) for i in (7, 8, 9)]
         source_row = {
             "raw_label": raw_label,
             "monthly_total": values[0],
@@ -516,6 +615,9 @@ def _parse_section_4_by_country(soup: BeautifulSoup, meta: ReleaseMetadata) -> l
             "ytd_export": values[3],
             "monthly_import": values[4],
             "ytd_import": values[5],
+            "published_ytd_yoy_total_pct": rates[0],
+            "published_ytd_yoy_export_pct": rates[1],
+            "published_ytd_yoy_import_pct": rates[2],
         }
 
         for flow, monthly_idx, ytd_idx in [
@@ -611,6 +713,305 @@ def section4_floor_check(
                 "a partner out-values the 'Total' grand-total row — the value "
                 "columns were likely misread (column-layout drift)"
             )
+    return None
+
+
+# --- Section 1: headline totals ---------------------------------------------
+
+# Row label -> flow, after `_section1_label_key`. The four labels are identical
+# on every page read while building the parser (June 2019, January-February
+# 2020, July 2022, January-February 2024, December 2024, December 2025, April,
+# June and November 2026).
+_SECTION1_ROW_FLOWS = {
+    "total export & import": "total",
+    "total export": "export",
+    "total import": "import",
+    "export-import balance": "balance",
+}
+_SECTION1_FLOWS = ("total", "export", "import", "balance")
+
+_SECTION1_MOM_RE = re.compile(r"month\s*-?\s*on\s*-?\s*month", re.IGNORECASE)
+_SECTION1_YOY_RE = re.compile(r"year\s*-?\s*on\s*-?\s*year", re.IGNORECASE)
+
+# Every figure is printed to one decimal, so each is within 0.05 of its true
+# value and a sum or difference of two, compared with a third, can be out by up
+# to 0.15 from rounding alone (November 2026: 4,297.3 + 3,121.9 = 7,419.2
+# against a printed 7,419.1).
+_SECTION1_IDENTITY_TOLERANCE = 0.2
+
+
+def _section1_label_key(raw: str) -> str:
+    s = re.sub(r"\s+", " ", raw.replace("\xa0", " ")).strip().lower()
+    s = re.sub(r"\s*&\s*", " & ", s)
+    s = re.sub(r"\s*-\s*", "-", s)
+    return s
+
+
+def _section1_read_table(table, *, combined: bool, url: str) -> dict | None:
+    """Read one <table> as a headline-totals table.
+
+    Returns {"rows": {flow: {"raw_label", "values"}}, "header": [...]}, or
+    None when the table is not one this parser can vouch for: no recognised
+    rows, a row of the wrong width, a non-numeric value cell, a repeated row
+    label, or rate columns whose headers are not in the order the parser
+    assumes. The header check matters because the three printed rates are
+    adjacent bare numbers: if GACC reordered them, nothing in the data rows
+    would show it.
+
+    Regular release, 6 cells per row:
+      label | month | 1-to-N | month-on-month % | year-on-year % (month)
+            | year-on-year % (1-to-N)
+    Combined January-February release, 3 cells per row:
+      label | 1-to-2 | year-on-year %
+    Trailing cells with no text beyond those widths are layout spacers and
+    are ignored (and counted, for the stored row).
+    """
+    expected_cells = 3 if combined else 6
+    expected_rates = ["yoy"] if combined else ["mom", "yoy", "yoy"]
+
+    rows: dict[str, dict] = {}
+    header: list[str] = []
+    rate_headers: list[str] = []
+    for tr in table.find_all("tr"):
+        cells = tr.find_all(["td", "th"], recursive=False)
+        if not cells:
+            continue
+        flow = _SECTION1_ROW_FLOWS.get(_section1_label_key(cells[0].get_text()))
+        if flow is None:
+            if rows:
+                continue  # notes under the data rows
+            texts = [t for t in (_cell_text(c) for c in cells) if t]
+            for t in texts:
+                if _SECTION1_MOM_RE.search(t):
+                    rate_headers.append("mom")
+                elif _SECTION1_YOY_RE.search(t):
+                    rate_headers.append("yoy")
+            if texts and not any(
+                t.lower().startswith("unit")
+                or _RELEASE_TITLE_RE.match(t)
+                or _RELEASE_TITLE_JAN_FEB_RE.match(t)
+                for t in texts
+            ):
+                header.append(" | ".join(texts))
+            continue
+        if flow in rows:
+            log.warning("Section 1 page %s repeats the %r row in one table", url, flow)
+            return None
+        # Some pages close every row with a zero-width spacer cell (the
+        # January-February 2023 pages do). A trailing cell with no text is
+        # dropped only while the row is wider than expected, so an empty cell
+        # in a row of the right width still fails the number check below.
+        dropped = 0
+        while len(cells) > expected_cells and not _cell_text(cells[-1]):
+            cells = cells[:-1]
+            dropped += 1
+        if len(cells) != expected_cells:
+            log.warning(
+                "Section 1 page %s: %r row has %d cells, expected %d for a %s release",
+                url, flow, len(cells), expected_cells,
+                "combined January-February" if combined else "regular",
+            )
+            return None
+        try:
+            values = [_parse_number(c.get_text()) for c in cells[1:]]
+        except ValueError:
+            log.warning("Section 1 page %s: non-numeric cell in the %r row", url, flow)
+            return None
+        rows[flow] = {"raw_label": _cell_text(cells[0]), "values": values,
+                      "trailing_empty_cells_dropped": dropped}
+
+    if not rows:
+        return None
+    if rate_headers != expected_rates:
+        log.warning(
+            "Section 1 page %s: rate column headers read %s, expected %s; "
+            "not ingesting a table whose printed rates cannot be labelled",
+            url, rate_headers, expected_rates,
+        )
+        return None
+    return {"rows": rows, "header": header}
+
+
+def _parse_section_1_totals(
+    soup: BeautifulSoup, meta: ReleaseMetadata
+) -> list[ParsedObservation]:
+    """Section 1: 'China's Total Export & Import Values' — GACC's headline
+    table of China's trade with the world: total, exports, imports and the
+    balance, in the month and cumulatively, with GACC's own printed growth
+    rates. The figures news stories lead with.
+
+    Emits one observation per (row, period_kind): 'monthly' + 'ytd' for a
+    regular release, 'cumulative_jan_feb' for a combined January-February one.
+    flow is 'total' | 'export' | 'import' | 'balance'. partner_country and
+    commodity_label are NULL: these rows are China-with-the-world totals, and
+    leaving the partner empty keeps them out of every by-partner query. (The
+    by-country table's own 'Total' row holds the same quantity in a different
+    unit; the aggregate analysers select on partner_country = 'Total' with no
+    section filter, so a second 'Total' here would be summed into theirs.)
+
+    GACC's printed month-on-month and year-on-year rates go in source_row
+    only, never as observations: they are GACC's statements about the values,
+    kept for display beside any rate Meridian computes. The balance row prints
+    no rates ('-').
+
+    Returns [] (which scrape_release records as 'failed', and the snapshot
+    replay as 'empty_parse') when the page is a headline-totals page but the
+    table cannot be read with confidence: no unit row, an unexpected row
+    width, misordered rate headers, or two tables on the page that disagree.
+    Some pages carry the same table twice (January-February 2020 does); equal
+    copies are read once.
+
+    Raises UnparseableReleasePage for pages that are not this table at all:
+    another description under the section-1 catch-all, or no HTML table."""
+    if not is_section1_totals_description(meta.description):
+        raise UnparseableReleasePage(
+            f"Section 1 page {meta.source_url} is not the headline-totals table "
+            f"({meta.description!r}); no parser for it"
+        )
+    container = soup.find("div", class_="atcl-cnt")
+    if container is None:
+        raise UnparseableReleasePage(f"Section 1 page {meta.source_url} missing .atcl-cnt")
+    tables = container.find_all("table")
+    if not tables:
+        raise UnparseableReleasePage(
+            f"Section 1 page {meta.source_url} has no table inside .atcl-cnt"
+        )
+    if meta.unit is None:
+        log.warning(
+            "Section 1 page %s prints no unit row; not ingesting values whose "
+            "scale the page does not state", meta.source_url,
+        )
+        return []
+
+    readings = [
+        (i, r) for i, t in enumerate(tables)
+        if (r := _section1_read_table(
+            t, combined=meta.is_jan_feb_combined, url=meta.source_url)) is not None
+    ]
+    if not readings:
+        return []
+    table_index, reading = readings[0]
+    for i, other in readings[1:]:
+        if {f: r["values"] for f, r in other["rows"].items()} != {
+            f: r["values"] for f, r in reading["rows"].items()
+        }:
+            log.warning(
+                "Section 1 page %s: tables %d and %d both carry totals but "
+                "disagree; not ingesting either", meta.source_url, table_index, i,
+            )
+            return []
+
+    period_iso = meta.period.isoformat()
+    out: list[ParsedObservation] = []
+    for flow in _SECTION1_FLOWS:
+        row = reading["rows"].get(flow)
+        if row is None:
+            continue  # section1_floor_check reports the missing row
+        values = row["values"]
+        common = {
+            "raw_label": row["raw_label"],
+            "header": reading["header"],
+            "unit_printed": meta.unit_printed,
+            "table_index": table_index,
+            "tables_with_totals": len(readings),
+        }
+        if row.get("trailing_empty_cells_dropped"):
+            # Recorded only where it happened, so rows parsed from every
+            # other page keep the source_row they already have.
+            common["trailing_empty_cells_dropped"] = row["trailing_empty_cells_dropped"]
+        if meta.is_jan_feb_combined:
+            cumulative, yoy = values
+            source_row = {
+                **common,
+                "cumulative_value": cumulative,
+                "published_cumulative_yoy_pct": yoy,
+            }
+            kinds = [("cumulative_jan_feb", cumulative)]
+        else:
+            month, ytd, mom, yoy, ytd_yoy = values
+            source_row = {
+                **common,
+                "monthly_value": month,
+                "ytd_value": ytd,
+                "published_mom_pct": mom,
+                "published_yoy_pct": yoy,
+                "published_ytd_yoy_pct": ytd_yoy,
+            }
+            kinds = [("monthly", month), ("ytd", ytd)]
+        for kind, value in kinds:
+            if value is None:
+                continue
+            out.append(
+                ParsedObservation(
+                    section_number=meta.section_number,
+                    period=period_iso,
+                    period_kind=kind,
+                    currency=meta.currency,
+                    unit=meta.unit,
+                    flow=flow,
+                    value=value,
+                    source_row=source_row,
+                )
+            )
+    return out
+
+
+def section1_floor_check(
+    observations: list[ParsedObservation], meta: ReleaseMetadata
+) -> str | None:
+    """Plausibility floor for a section-1 parse (same reject => 'failed' =>
+    no release row contract as `section4_floor_check`).
+
+    The table is four rows bound by two identities, so the check is
+    arithmetic, not a count: for each period kind, all four rows must be
+    present, exports + imports must equal the total, and exports - imports
+    must equal the balance, each within rounding. A column shift or a
+    mislabelled row breaks at least one. For a regular release the cumulative
+    figure must also be no smaller than the month's for the three gross
+    flows (the balance can be either way round).
+
+    Returns a human-readable reason to reject, or None if plausible. Scoped
+    to section 1; returns None for anything else."""
+    if meta.section_number != 1:
+        return None
+
+    expected_kinds = (
+        {"cumulative_jan_feb"} if meta.is_jan_feb_combined else {"monthly", "ytd"}
+    )
+    by_kind: dict[str, dict[str, float | None]] = {}
+    for o in observations:
+        by_kind.setdefault(o.get("period_kind"), {})[o.get("flow")] = o.get("value")
+    if set(by_kind) != expected_kinds:
+        return (
+            f"period kinds parsed {sorted(str(k) for k in by_kind)}, expected "
+            f"{sorted(expected_kinds)} for this release shape"
+        )
+
+    tol = _SECTION1_IDENTITY_TOLERANCE
+    for kind in sorted(by_kind):
+        vals = by_kind[kind]
+        missing = [f for f in _SECTION1_FLOWS if vals.get(f) is None]
+        if missing:
+            return f"{kind}: no value for the {', '.join(missing)} row(s)"
+        total, export, import_, balance = (vals[f] for f in _SECTION1_FLOWS)
+        if abs(export + import_ - total) > tol:
+            return (
+                f"{kind}: exports {export} + imports {import_} do not equal the "
+                f"total {total} (rows or columns were likely misread)"
+            )
+        if abs(export - import_ - balance) > tol:
+            return (
+                f"{kind}: exports {export} - imports {import_} do not equal the "
+                f"balance {balance} (rows or columns were likely misread)"
+            )
+    if not meta.is_jan_feb_combined:
+        for flow in ("total", "export", "import"):
+            if by_kind["ytd"][flow] + tol < by_kind["monthly"][flow]:
+                return (
+                    f"{flow}: the cumulative figure {by_kind['ytd'][flow]} is "
+                    f"smaller than the month's {by_kind['monthly'][flow]} (the "
+                    f"two value columns were likely swapped)"
+                )
     return None
 
 
@@ -897,3 +1298,16 @@ def section56_floor_check(
             f"was read as the quantity column (column-layout drift)"
         )
     return None
+
+
+def release_floor_check(
+    observations: list[ParsedObservation], meta: ReleaseMetadata
+) -> str | None:
+    """The plausibility floor for whichever section `meta` names: the first
+    reason any section's check gives, or None. One entry point so the live
+    walker and the snapshot replay cannot apply different sets of checks."""
+    return (
+        section1_floor_check(observations, meta)
+        or section4_floor_check(observations, meta)
+        or section56_floor_check(observations, meta)
+    )

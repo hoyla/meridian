@@ -52,7 +52,8 @@ support a `--comparison-scope` flag that picks
                 ┌──────────────────────────────────────────┐
                 │  external sources                        │
                 │  english.customs.gov.cn (GACC HTML)      │
-                │  ec.europa.eu/eurostat (bulk 7z)         │
+                │  ec.europa.eu/eurostat (bulk 7z; and the │
+                │    Comext data service, headline totals) │
                 │  api.uktradeinfo.com (HMRC OData)        │
                 │  data-api.ecb.europa.eu (FX rates)       │
                 └──────────────────────────────────────────┘
@@ -64,7 +65,9 @@ support a `--comparison-scope` flag that picks
                 │  raw_rows (preserved verbatim)           │
                 │  • eurostat_raw_rows                     │
                 │  • hmrc_raw_rows                         │
-                │  • source_snapshots (GACC HTML bytes)    │
+                │  • source_snapshots (GACC HTML bytes,    │
+                │    Comext data-service responses)        │
+                │  • eurostat_series_vintages (+ _rows)    │
                 │  • releases (per source × period)        │
                 └──────────────────────────────────────────┘
                                   │
@@ -88,6 +91,8 @@ support a `--comparison-scope` flag that picks
                 │  • hs_group_yoy{,_export}                │
                 │  • hs_group_trajectory{,_export}         │
                 │  • narrative_hs_group (LLM scaffold)     │
+                │  • comparative_facts (records, runs,     │
+                │    running totals; one per line × month) │
                 │  • append-plus-supersede chain           │
                 └──────────────────────────────────────────┘
                                   │
@@ -177,7 +182,28 @@ scrape.py --hmrc-period 2026-02
 
 # ECB FX rates (for GBP→EUR conversion)
 scrape.py --fetch-fx CNY --fetch-fx GBP
+
+# GACC: re-parse stored pages a newly added parser can read (no request to GACC)
+scrape.py --gacc-replay-snapshots [--dry-run]
+
+# Eurostat: read its CURRENT monthly totals for EU-27 trade with China and
+# keep them as a dated version (see "Eurostat's current series" below)
+scrape.py --eurostat-current-totals [--dry-run] [--force]
 ```
+
+`--gacc-replay-snapshots` parses every stored page whose latest
+terminal state is `no_parser`, then persists in order of section,
+currency, period and publication date, so that a later-published
+second page for a release is applied last. It prints an inventory by
+section and currency (months held, gaps, pages that need a look);
+`--dry-run` prints the same and writes nothing. It was built for the
+commodity tables and reused on 2026-12-16 for GACC's headline totals
+table (section 1). On a database where
+`migrations/2026-12-16-gacc-section1-unit-pair.sql` has not been
+applied it holds the dollar headline pages back, names the migration
+in the inventory and writes nothing for them, so the same command
+stores them afterwards. `--periodic-run` prints a `WARNING:` line
+naming that migration on every run until it is applied.
 
 ### Analyse
 
@@ -188,10 +214,25 @@ scrape.py --analyse mirror-gap-trends
 scrape.py --analyse hs-group-yoy [--flow 1|2] [--comparison-scope SCOPE]
 scrape.py --analyse hs-group-trajectory [--flow 1|2] [--comparison-scope SCOPE]
 scrape.py --analyse gacc-aggregate-yoy
+scrape.py --analyse comparative-facts [--facts-anchors N] [--facts-dry-run]
 
 # LLM lead-scaffold (consumes existing findings)
 scrape.py --analyse llm-framing [--llm-model NAME]
+
+# What both tabs would say first, computed in memory. Stores nothing.
+scrape.py --brief-dry-run [--brief-period YYYY-MM] [--brief-months N]
 ```
+
+`comparative-facts` stores one finding per line per month for each
+line's two most recent months (`--facts-anchors` to cover more).
+`--facts-dry-run` counts what the thresholds produce and writes
+nothing: the calibration step. `--brief-dry-run` prints the five
+lines, the fixed places, the unusual list, the drivers split, the
+swings since the last read and the release preview for the latest
+month of each track, from facts computed in memory. Both open read
+connections only, so they can be pointed at a database that must not
+be written to (`scripts/readonly_dry_run.sh` does that, and refuses to
+start unless Postgres confirms the connection is read-only).
 
 The four hs-group passes are scope-aware: re-run them with
 `--comparison-scope eu_27 / uk / eu_27_plus_uk` to fill the findings
@@ -252,6 +293,38 @@ Layer 2 (scheduler) is currently a Claude Code Routine
 the journalist) is currently manual. See
 `dev_notes/2026-05-11-periodic-runs-design.md`.
 
+#### Eurostat's current series (2026-12-17)
+
+One exception to "the orchestrator does not fetch". Each Eurostat
+month is stored once, and Eurostat goes on revising, so the stored
+months drift from its current figures (measured on 16 December 2026:
+3% to 6% for imports from China in 2025 and 2026; see
+[methodology.md §7](methodology.md#7-known-fragility)). The EU-27
+headline lines are therefore computed on Eurostat's current series,
+which `eurostat_current.py` reads from the Comext data service in one
+small request (totals only) and keeps as a dated version each time
+the response differs from every version held.
+
+- `--periodic-run` and the poller's export cycle make that read first,
+  when one is due: at most once in 20 hours while the version held
+  reaches the latest ingested month, at most once in 30 minutes while
+  it does not. A failed read is logged and the run continues.
+- After a main cycle that had nothing to do,
+  `periodic.refresh_europe_comparisons` recomputes the EU-27 lines if
+  a version has been read since they were last computed, and rebuilds
+  the portal snapshot only if a finding changed. It records no
+  `brief_runs` row and does not advance the subscriber cycle. A run
+  that also rebuilds the snapshot on the GACC track builds one
+  snapshot.
+- While the series does not reach the month just ingested (usual on a
+  release morning: the monthly file lands before the data service is
+  updated), the page gives the month's EU-27 figures without rates,
+  records or running totals, and the run report carries a `WARNING:`
+  line saying so and why. The next run asks again.
+- `--eurostat-current-totals` does the read at once and reports what
+  changed. With `--dry-run` it reads and compares and writes nothing,
+  and needs no migration.
+
 ### The GACC-update track (second release track, 2026-07-05)
 
 ```bash
@@ -276,6 +349,21 @@ its own `trigger='gacc_update'` whose `data_period` is the **GACC month**
 (`MAIN_TRACK_TRIGGERS` inclusion list; an unscoped MAX would let one
 track no-op the other). `periodic_run_log.track` keeps the two cycles'
 telemetry distinguishable.
+
+**The page has two reading orders (2026-12-16).** Once the month's
+world export line has `comparative_facts` findings, the GACC page
+leads with the release in five lines and with cards showing the figure
+GACC published (dollars, then the euro conversion); until then it
+renders as before. Design and the rulings this reverses:
+`dev_notes/2026-12-16-comparative-facts-and-published-figures.md`.
+
+**When a GACC month has arrived.** GACC's headline totals pages are
+stored as releases too, but a month held only as headline totals has
+not arrived: the page is built from the by-country table.
+`db.month_arrival_predicate()` states that once, and the poller, this
+track's trigger, the reporter email and the source-status table all
+apply it. A headline page that arrives separately is new data and
+takes the quiet-refresh path.
 
 Both tracks rebuild the ONE portal snapshot (tabs are client-side panels
 of a single static blob): a GACC-triggered rebuild recomputes the
@@ -524,6 +612,11 @@ releases               (per source × period; one row per ingestable file/page)
    ├──── eurostat_raw_rows ──────┐
    ├──── hmrc_raw_rows ──────────┤
    └──── source_snapshots        │   (GACC HTML bytes, sha256-deduped)
+            │                    │
+            └── eurostat_series_vintages ── eurostat_series_vintage_rows
+                                 │   (each distinct response of Eurostat's
+                                 │    current headline series, append-only;
+                                 │    not joined to releases)
                                  │
                                  ▼
                       observations (normalised cells)
@@ -551,6 +644,20 @@ to the observations it cited (via `findings.observation_ids[]`).
 The brief's "Sources" appendix lists every third-party URL the
 brief rests on with fetch timestamps.
 
+A `comparative_facts` finding on Eurostat's current series cites two
+things: the rows of the version it was computed from
+(`detail.vintage.row_ids`, in `eurostat_series_vintage_rows`, whose
+version row points at the raw response in `source_snapshots`), and,
+as `observation_ids`, the stored observations for the month and the
+month a year earlier, so that the difference between what Eurostat
+publishes on that date and what was first stored can be drilled into.
+
+**Kept in the repository, not the database:**
+`reference/coverage_ledger/` holds the coverage ledger, four
+append-only CSV files that log what news organisations and the
+statistical offices published after each release and score it against
+the page a reporter could see. See [coverage-ledger.md](coverage-ledger.md).
+
 ## External dependencies
 
 What fails (and how the tool degrades) if each is unreachable:
@@ -559,6 +666,7 @@ What fails (and how the tool degrades) if each is unreachable:
 |---|---|---|
 | `english.customs.gov.cn` | GACC ingest | Existing data still queryable; brief's mirror-trade section ages |
 | Eurostat bulk file server | New-period Eurostat ingest | Existing periods unaffected; trajectories shrink at the leading edge |
+| Eurostat Comext data service (`ec.europa.eu/eurostat/api/comext/dissemination`) | Reading Eurostat's current headline series | The EU-27 lines keep the last version read. If none was read, or it does not reach the month, they give the month's figures without comparisons, and the run report says so |
 | `api.uktradeinfo.com` | HMRC OData ingest | UK scope's findings age; eu_27 + eu_27_plus_uk unaffected |
 | ECB SDMX | FX rate refresh | New CNY/GBP→EUR conversions can't run; cached rates work |
 | Ollama daemon (`localhost:11434`) | LLM lead-scaffold pass | Leads file empty / stale; brief is unaffected (no LLM in the loop) |

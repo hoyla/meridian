@@ -349,6 +349,17 @@ def nk_china_all_goods_share(
     return (current_end_yyyymm,)
 
 
+def nk_comparative_facts(series_key: str, anchor_yyyymm: str) -> tuple[str, str]:
+    """A comparative_facts finding is identified by the line and the anchor
+    month. `series_key` is the line's stable identity as built by
+    comparative_facts (for example 'gacc:agg:eu_bloc:export' or
+    'eurostat:eu27:cn_only:balance'); it already carries the source, the
+    partner or scope and the flow, so one subkind serves every line. The
+    currency is deliberately NOT part of the key: a GACC line holds its
+    dollar and yuan readings on one finding, side by side."""
+    return (series_key, anchor_yyyymm)
+
+
 def nk_gacc_bilateral_aggregate_yoy(
     alias_id: int,
     current_end_yyyymm: str,

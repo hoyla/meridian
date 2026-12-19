@@ -190,6 +190,60 @@ def test_missing_months_finds_holes_and_respects_january():
     assert routine_log._missing_months([date(2026, 4, 1)], allow_january_gap=False) == []
 
 
+def test_a_month_held_only_as_headline_totals_has_not_arrived(clean_db, test_db_url):
+    """GACC's headline totals table (section 1) does not make a month
+    "arrived": it is not the latest month in the status table, and it does
+    not fill a gap in the by-country series (which would hide a missing
+    table). See db.month_arrival_predicate."""
+    import db
+
+    def _add(period, section, currency="CNY"):
+        with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO releases (source, source_url, period, section_number, "
+                "currency, release_kind) VALUES ('gacc', %s, %s, %s, %s, 'preliminary')",
+                (f"http://example/gacc-{period:%Y%m}-s{section}", period,
+                 section, currency))
+            conn.commit()
+
+    # By-country tables for March and May 2026; headline totals for March,
+    # April, May and June. April's by-country table is missing.
+    for month, section in ((3, 4), (5, 4), (3, 1), (4, 1), (5, 1), (6, 1)):
+        _add(date(2026, month, 1), section)
+
+    gacc = {s.source: s for s in routine_log.compute_status()}["gacc"]
+    assert gacc.latest_period_in_db == date(2026, 5, 1)
+    assert gacc.period_gaps == (date(2026, 4, 1),)
+    assert db.gacc_headline_only_month() == date(2026, 6, 1)
+
+    # Once June's by-country table is in, June has arrived.
+    _add(date(2026, 6, 1), 4)
+    gacc = {s.source: s for s in routine_log.compute_status()}["gacc"]
+    assert gacc.latest_period_in_db == date(2026, 6, 1)
+    assert db.gacc_headline_only_month() is None
+
+
+def test_the_arrival_rule_leaves_other_sources_alone(clean_db, test_db_url):
+    """Eurostat and HMRC release rows carry no section number; a row of
+    another source that happened to carry section 1 would still count."""
+    import db
+    with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO releases (source, source_url, period, section_number) VALUES "
+            "('eurostat', 'http://example/eu', %s, NULL), "
+            "('hmrc', 'http://example/hmrc', %s, 1)",
+            (date(2026, 10, 1), date(2026, 9, 1)))
+        cur.execute("SELECT source, MAX(period) FROM releases WHERE "
+                    + db.month_arrival_predicate() + " GROUP BY source")
+        got = dict(cur.fetchall())
+        cur.execute("SELECT count(*) FROM releases r WHERE "
+                    + db.month_arrival_predicate("r"))
+        aliased = cur.fetchone()[0]
+    assert got == {"eurostat": date(2026, 10, 1), "hmrc": date(2026, 9, 1)}
+    assert aliased == 2
+    assert db.gacc_headline_only_month() is None
+
+
 def test_render_status_table_flags_period_gaps(clean_db, test_db_url):
     with psycopg2.connect(test_db_url) as conn, conn.cursor() as cur:
         # HMRC published Jan, Mar, Apr 2026 — Feb is a hole behind the frontier.

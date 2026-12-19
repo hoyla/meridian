@@ -5,6 +5,91 @@ What's still open. For history of what shipped, see
 the original Phase 1–6 plan, look at the git log around
 `8f18e68`–`5d0e23e` (2026-05-09 to 2026-05-10).
 
+## Comparative facts and published figures — built 2026-12-16/17; deployment and follow-ons open
+
+The six "Now" items of the reporter-output review dated 15 December 2026
+("Meridian: improving story-finding and presentation for reporters"):
+comparative facts for every series held, GACC's headline table and its
+published figure first, the release in five lines, ranking by money and
+rarity with fixed places, the release preview, and the coverage ledger.
+What was built, what was measured and why:
+[`2026-12-16-comparative-facts-and-published-figures.md`](2026-12-16-comparative-facts-and-published-figures.md).
+Summary: [`history.md`](history.md) § 2026-12-16/17. Keeping the ledger:
+[`../docs/coverage-ledger.md`](../docs/coverage-ledger.md).
+
+**Deployment is by hand and had not been done when this was written.**
+Three migrations, the replay of stored headline pages and the first read of
+Eurostat's current series, in the order given in the dev note's "Commands"
+section. Until they are run a GACC headline page in dollars is recorded
+`failed` and retried, the replay holds the dollar headline pages back, the
+six new caveat codes go unexplained on the Method tab, and the Full
+briefing's EU-27 lines give the month's figures without comparisons. The run
+report names each missing migration on every run. The code was run in that
+state on 2026-12-17 (the dev note's "Commands" section).
+`migrations/2026-12-16-gacc-section1-unit-pair.sql` should be applied before
+GACC's full-year release, expected about 13 January 2027.
+
+**A decision asked on 2026-12-16 and not answered when this was written:**
+whether each run should read Eurostat's current totals and keep every
+version (as built), or the Full briefing should give the month's figures
+with no comparisons, or keep its previous lead. The second means removing
+the read from `periodic.py` and the poller's export cycle. The third is one
+switch, `report_render_html._BRIEFING_LEAD_WITH_MONTH`. Whether the Full
+briefing leads with the single month is the desk's choice in any case.
+
+Open, in rough order of value. Detail and evidence for each are in the dev
+note, section 11.
+
+1. **Re-read Eurostat months properly.** The review ranked this "Next" (its
+   item 12); on the evidence it should have been "Now". Only the two
+   headline flows for China, Hong Kong and Macao are on Eurostat's current
+   series. The 12-month cards, product groups, tables and workbook still use
+   each month as first stored, and the page built on 16 December 2026 gives
+   12-month imports from China as €608.96bn where Eurostat's current series
+   gives €627.6bn.
+   Measure the drift at product level (CN8, the watched groups) before
+   choosing a design: it has not been measured.
+2. **Measure HMRC's drift.** UK lines are marked "as first stored". Two
+   attempts to read uktradeinfo aggregates on 2026-12-16 timed out.
+3. **Find the cause of the 2025 and 2026 import revisions.** Eurostat's
+   current figures for imports from China stand 3% to 6% above the stored
+   ones for 2025 and for January to July 2026. No documented cause was
+   found. The page reports the size and offers no reason.
+4. **Surface revisions as findings.** Successive versions of the current
+   series are kept, and `eurostat_current.revisions_between` compares two. A
+   revision that changes a published rate is a story class in the review's
+   table.
+5. **Enter Eurostat's next release date.** Its release of 16 December 2026
+   prints "Next release: 15 January 2027"; `release_calendar` holds an
+   estimate. Entering it changes three existing tests and narrows the
+   poller's window.
+6. **Tell the Chat space when held-back comparisons are restored**, and make
+   the guarded read from the poller's tick, so a release morning's rates
+   appear without waiting for the next Routine fire.
+7. **A stricter rule for when a GACC month has arrived, and a headline-only
+   early page.** The rule as built keeps the behaviour from before the
+   headline table was parsed, including its weakness: a commodity table
+   arriving before the by-country table also counts. A page built from the
+   headline table alone, at the moment the wires file, is a product decision.
+8. **Corrected GACC publication dates for 2018 to early 2020.** Those pages
+   print MM/DD/YYYY and were stored with a wrong date or none. The parser now
+   reads them correctly; the stored rows are untouched. Store the corrected
+   date beside the original, in a new column.
+9. **Extend the Eurostat window before 2019**, once the duplicate 2017 and
+   2018 rows are resolved (see "2017 pre-v2 COMEXT format duplicate
+   `000TOTAL` rows" below), so "the highest in data held" covers more.
+10. **Parse Eurostat's release table**, so its printed rates sit beside the
+    computed ones, as GACC's do.
+11. **Re-score the coverage ledger** against the first page built with this
+    work. The first batch (41 facts from 19 stories and releases) was scored
+    against pages built before it: 1 yes, 10 partly, 27 no, 3 not scored.
+12. **Feed the comparative facts to the machine-drafted leads.** The
+    synthesis fact set does not include them. (The "Streak/rank facts"
+    residual under the GACC-only page, below.)
+
+The review's "Next" and "Later" recommendations (items 7 to 15) are not
+approved and are not listed here.
+
 ## Portal / data-integrity backlog — remaining small items
 
 Nearly all of the 2026-06-22/23 deploy batch shipped and is live (see history.md:
@@ -143,7 +228,10 @@ Residuals, none scheduled (v1.1 candidates from the design session):
 - **Reconciliation note on the MAIN briefing** — score the previous GACC
   early read when Eurostat confirms its month (design doc § cross-page).
 - **Streak/rank facts** — code-computed ("third consecutive month of US
-  decline") feeding the synthesis fact set.
+  decline") feeding the synthesis fact set. *Half done 2026-12-16:* the
+  facts are computed, stored as `comparative_facts` findings and shown on
+  the page in their own blocks. They are still not in the synthesis fact
+  set.
 - **Publish guard** — `--upload-to-portal` warns when the bundle carries
   fewer generated takes than the live snapshot (the 2026-07-05 near-miss:
   a bundle built without bucket env had empty takes and would have wiped

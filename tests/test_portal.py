@@ -918,6 +918,60 @@ def test_glossary_web_hides_docx_bundle_terms():
     assert {t["term"] for t in parsed[0]["terms"]} == {"Shown", "Also shown"}
 
 
+def test_glossary_cross_links_point_at_this_pages_ids():
+    """docs/glossary.md links its own terms with GitHub heading anchors
+    (`#release-calendar`). On the portal a term's id is `gloss-…`, so the
+    renderer re-points them. Left as written the link matched no element, and
+    the tab router showed the Briefing tab (seen in a browser, 2026-12-17)."""
+    import report_builder as rb
+    from report_render_html import _glossary_html, _github_slug
+    groups = rb._parse_glossary_md(
+        "## Cat\n"
+        "### Alpha (one / two)\n"
+        "See [Beta](#beta-term), [gone](#hidden-term), "
+        "[the method page](methodology.md#x), [a site](https://example.org/a) "
+        "and [the tab](#tab-method).\n"
+        "### Beta term\nBack to **[Alpha](#alpha-one--two)**.\n"
+        "### Hidden term <!--web-hide-->\nbody\n")
+    h = _glossary_html(rm.Section(id="glossary", title="Glossary", kind="glossary",
+                                  metrics={"groups": groups}))
+    assert '<a href="#gloss-beta-term">Beta</a>' in h
+    assert '<a href="#gloss-alpha-one-two">Alpha</a>' in h
+    assert "#beta-term" not in h and "#alpha-one--two" not in h
+    # A term that is not on this page keeps its text and loses its link.
+    assert "gone" in h and "hidden-term" not in h
+    # Other kinds of link are left as they were.
+    assert '<a href="#tab-method">the tab</a>' in h
+    assert 'href="https://example.org/a"' in h
+    assert "the method page" in h and "methodology.md" not in h
+    assert _github_slug("Expectation axis (none_expected / due / overdue)") == \
+        "expectation-axis-none_expected--due--overdue"
+
+
+def test_every_glossary_cross_link_names_a_heading_in_the_file():
+    """A mistyped anchor would lose its link on the portal without a sound.
+    Every in-page link in docs/glossary.md must be the GitHub anchor of one of
+    the file's own headings, and every in-page link in the rendered tab must
+    point at an id that is on it."""
+    import re
+    import report_builder as rb
+    from report_render_html import _glossary_html, _github_slug, _gloss_anchor
+    text = rb._GLOSSARY_PATH.read_text(encoding="utf-8")
+    headings = [ln.lstrip("#").replace("<!--web-hide-->", "").strip()
+                for ln in text.splitlines() if ln.startswith(("## ", "### "))]
+    slugs = {_github_slug(t) for t in headings}
+    linked = set(re.findall(r"\]\(#([^)]+)\)", text))
+    assert linked and linked <= slugs, sorted(linked - slugs)
+
+    groups = rb._parse_glossary_md(text)
+    h = _glossary_html(rm.Section(id="glossary", title="Glossary", kind="glossary",
+                                  metrics={"groups": groups}))
+    ids = set(re.findall(r'<div class="gloss-item" id="([^"]+)"', h))
+    hrefs = set(re.findall(r'<a href="#([^"]+)">', h))
+    assert hrefs and hrefs <= ids, sorted(hrefs - ids)
+    assert _gloss_anchor("Footing") in hrefs
+
+
 def test_tables_tab_inline_and_download_only():
     r = _sample_report()
     h = render_html(r)

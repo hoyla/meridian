@@ -1,0 +1,16 @@
+code,label,added_on,note
+record_or_since,"Record or ""since"" marker on a level",2026-12-15,"The largest since, the fastest since, a record."
+count_above_threshold,Count above a threshold,2026-12-15,"The number of months above a round figure, against an earlier year."
+change_on_previous_month,Change on the previous period,2026-12-15,This month's level or rate against last month's (or last quarter's).
+fresh_month_balance,Fresh-month balance,2026-12-15,The surplus or deficit for the single month just published.
+per_day_or_ratio,Per-day figure and ratio,2026-12-15,Euros a day; imports for every euro of exports.
+running_total_vs_known_year,Running total against a known year,2026-12-15,The year so far against a record year or the same months a year earlier.
+value_vs_volume,Value against volume,2026-12-15,A rise by value set beside the rise by weight or units.
+base_effect,Base-effect caveat,2026-12-15,A rate explained by an unusual month a year earlier.
+member_state_balance,Member-state balance,2026-12-15,The balance with one EU member state.
+unit_counts_and_shares,Unit counts and import shares,2026-12-15,Numbers of cars; China's share of an import.
+policy_clock,Policy clock,2026-12-15,"A quota, tariff date or deadline the figures are read against."
+forecast_comparison,Forecast comparison,2026-12-15,The figure against a poll or a bank's forecast.
+published_basis_headline,Headline level or rate on the source's own basis,2026-12-17,"Added when the ledger was started. The review's twelve devices are framings beyond the plain figure; the commonest gap it found was a plain headline figure shown on another basis, which needs a place of its own."
+rank,Rank among partners or sources,2026-12-17,"Added when the ledger was started, for 'third-largest source, down from second'. The review counted ranks under comparative facts and had no device for them."
+revision,Figure revised by the source after first publication,2026-12-17,"Added when the ledger was started, after Eurostat's current figures were measured against the months Meridian stored."

@@ -1,0 +1,16 @@
+code,label,added_on,note
+watched_sector_surge,Surge in a watched sector,2026-12-15,
+mirror_gap,Gap between Chinese and EU figures,2026-12-15,
+headline_record_or_streak,Record or streak in a headline figure,2026-12-15,
+who_accounts,Who accounts for a change,2026-12-15,
+unwatched_sector_surge,Surge outside watched sectors,2026-12-15,
+eu_exports_fall,Fall in European exports to China,2026-12-15,
+dependence,Dependence on China for a product,2026-12-15,
+diversion_from_us,Diversion from the US,2026-12-15,
+policy_effect,"Effect of a quota, tariff or export control",2026-12-15,
+price_cutting,Price cutting,2026-12-15,
+unsupported_claim,A claim the data does not support,2026-12-15,
+uk_angle,UK angle,2026-12-15,
+revision,Revision that changes a figure,2026-12-15,
+third_country_routing,Goods routed through third countries,2026-12-15,
+monthly_headline,The month's headline figures (the release story),2026-12-17,"Added when the ledger was started. The review's fourteen classes are analytical stories; the commonest story on the beat is the release itself, and most facts logged from wire copy belong to it."

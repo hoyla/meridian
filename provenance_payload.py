@@ -260,6 +260,8 @@ def _arithmetic(subkind: str, detail: dict | None) -> list[str]:
                    "country split exists in this source; not an EU-specific "
                    "figure.")
         return out
+    if subkind.startswith("comparative_facts"):
+        return _comparative_facts_arithmetic(d)
     if subkind.startswith("cn8_yoy_mover"):
         t = d.get("totals") or {}
         prod = d.get("product") or {}
@@ -290,6 +292,293 @@ def _arithmetic(subkind: str, detail: dict | None) -> list[str]:
     return []
 
 
+_CURRENCY_WORDS = {"USD": "dollars", "CNY": "yuan", "EUR": "euros", "GBP": "sterling"}
+_CURRENCY_ADJ = {"USD": "dollar", "CNY": "yuan", "EUR": "euro", "GBP": "sterling"}
+
+
+# What a cross-check between GACC's two tables covers, in words.
+_CHECK_SPAN_WORDS = {
+    "monthly": "the month",
+    "ytd": "the year to date",
+    "cumulative_jan_feb": "January and February together",
+}
+
+# A kind of claim, in words, for the sentence that says where GACC's dollar
+# and yuan tables support different ones.
+_CLAIM_WORDS = {
+    ("extreme", "high"): "a high in the monthly figure",
+    ("extreme", "low"): "a low in the monthly figure",
+    ("rate_extreme", "high"): "a high in the growth rate",
+    ("rate_extreme", "low"): "a low in the growth rate",
+    ("same_month_extreme", "high"): "a high for the calendar month",
+    ("same_month_extreme", "low"): "a low for the calendar month",
+    ("streak", "run"): "a run of rises or falls",
+    ("streak", "break"): "the end of a run of rises or falls",
+}
+
+
+def _comparative_facts_arithmetic(d: dict) -> list[str]:
+    """The drawer for a comparative_facts finding: the level and its rates in
+    each published currency (printed and computed side by side), every fact
+    with the months and figures it compared, the window, and the conversion
+    paths behind any euro figure shown beside it."""
+    import comparative_facts as cf
+    from datetime import date as _date
+
+    out: list[str] = []
+    bases = d.get("bases") or {}
+    primary = d.get("primary_basis")
+    order = ([primary] if primary in bases else []) + [c for c in sorted(bases) if c != primary]
+
+    def month_words(iso: str, months: int = 1) -> str:
+        m = _date.fromisoformat(iso)
+        return f"January-February {m.year}" if months == 2 else cf.fmt_month(m)
+
+    def signed(pct: float) -> str:
+        return f"{pct * 100:+.1f}%"
+
+    # What footing the months are on decides how every rate and sum below is
+    # labelled, and whether they are shown at all (comparative_facts.
+    # _vintage_block). A finding stored before footings existed has none and
+    # reads as first releases.
+    vint = d.get("vintage") or {}
+    footing = vint.get("basis") or cf.VINTAGE_FIRST_RELEASE
+    if footing == cf.VINTAGE_SOURCE_CURRENT:
+        figures = vint.get("label") or "Eurostat's current figures"
+        summed = f"Summed from {figures}."
+    elif footing == cf.VINTAGE_FIRST_STORED:
+        figures = "the figures as Meridian first stored them"
+        summed = "Summed from the months as Meridian first stored them."
+    else:
+        figures = "the stored first-release figures"
+        summed = "Summed from the stored first-release months."
+
+    if vint.get("comparisons") == "withheld":
+        # The month's own figure, why nothing else is shown, and where the
+        # rest is. No rate, record, run or running total appears here: the
+        # drawer is part of the page.
+        for ccy in order:
+            lvl = bases[ccy]["level"]
+            out.append(f"In {_CURRENCY_WORDS.get(ccy, ccy)}, as published: "
+                       f"{lvl['text']} in "
+                       f"{month_words(lvl['period'], lvl.get('months', 1))}.")
+        if vint.get("statement"):
+            out.append(vint["statement"])
+        out.append("The rate, records, runs and running totals computed for "
+                   "this month are stored with the finding (detail.bases), "
+                   "marked as withheld, and are not shown on any page.")
+        return out
+
+    for ccy in order:
+        b = bases[ccy]
+        lvl, yoy = b["level"], (b.get("changes") or {}).get("yoy") or {}
+        line = (f"In {_CURRENCY_WORDS.get(ccy, ccy)}, as published: {lvl['text']} "
+                f"in {month_words(lvl['period'], lvl.get('months', 1))}.")
+        if yoy.get("prior_value") is not None:
+            line += f" A year earlier: {cf.fmt_money(yoy['prior_value'], ccy)}"
+            if yoy.get("pct") is not None:
+                line += f", so {signed(yoy['pct'])} computed from {figures}"
+            if yoy.get("printed_pct") is not None:
+                line += f"; the source's own printed rate is {signed(yoy['printed_pct'])}"
+            line += "."
+        elif yoy.get("reason") == "combined_release":
+            line += (" No like-for-like month a year earlier: January and February "
+                     "were published as one figure that year.")
+        out.append(line)
+        roll = (b.get("changes") or {}).get("rolling_12m") or {}
+        if roll.get("value") is not None and roll.get("end"):
+            line = (f"Over the 12 months to {month_words(roll['end'])}: "
+                    f"{cf.fmt_money(roll['value'], ccy)}")
+            if roll.get("prior_value") is not None:
+                line += f"; the 12 months before: {cf.fmt_money(roll['prior_value'], ccy)}"
+                if roll.get("pct") is not None:
+                    line += f", so {signed(roll['pct'])}"
+            out.append(line + ". " + summed)
+        if ccy == primary:
+            out.extend(_first_stored_lines(vint, ccy))
+        if ccy != primary and primary in bases:
+            # The page states its comparisons in the primary currency. The
+            # same comparisons in this one are stored with the finding
+            # (detail.bases); repeating them here doubled every drawer, and a
+            # claim that differs between the two currencies is named below.
+            if b.get("facts"):
+                out.append(
+                    f"The comparisons above were also computed in "
+                    f"{_CURRENCY_WORDS.get(ccy, ccy)} and are stored with the "
+                    "finding.")
+            continue
+        for f in b.get("facts") or []:
+            ev = "; ".join(
+                f"{month_words(e['period'], e.get('months', 1)) if e.get('months', 1) <= 2 else e['period'][:4]} "
+                f"{cf.fmt_money(e['value'], ccy)}"
+                for e in f.get("evidence") or []
+            )
+            text = f["text"][:1].upper() + f["text"][1:]
+            out.append(f"{text}." + (f" Figures compared: {ev}." if ev else ""))
+        win = (b.get("window") or {}).get("statement")
+        if win:
+            out.append(win)
+    diffs = d.get("cross_currency") or []
+    if diffs and primary in bases:
+        # Named in words and by currency: a month can be a high in dollars
+        # and a low in yuan, and a reporter has to see which is which.
+        others = [c for c in order if c != primary]
+        other = others[0] if others else None
+        p_words = _CURRENCY_WORDS.get(primary, primary)
+        o_words = _CURRENCY_WORDS.get(other, other)
+        only_p, only_o, both = [], [], []
+        for df in diffs:
+            words = _CLAIM_WORDS.get(tuple(df.get("claim") or ()),
+                                     " ".join(str(x) for x in df.get("claim") or ()))
+            in_p, in_o = df.get(primary) is not None, df.get(other) is not None
+            (both if in_p and in_o else only_p if in_p else only_o).append(words)
+        parts = []
+        if only_p:
+            parts.append(f"In {p_words} but not in {o_words}: {', '.join(only_p)}.")
+        if only_o:
+            parts.append(f"In {o_words} but not in {p_words}: {', '.join(only_o)}.")
+        if both:
+            parts.append("In both, but reaching back to a different month or "
+                         f"running for a different length: {', '.join(both)}.")
+        out.append(
+            f"GACC's {_CURRENCY_ADJ.get(primary, primary)} and "
+            f"{_CURRENCY_ADJ.get(other, other)} tables do not support the same "
+            "claims this month. " + " ".join(parts)
+            + f" The difference is the exchange rate. The claims listed above are "
+            f"the ones in {p_words}; those in {o_words} are stored with the finding."
+        )
+    check = d.get("printed_check") or {}
+    for ccy, kinds in sorted(check.items()):
+        for kind, chk in sorted(kinds.items()):
+            head = chk.get("headline_table_value")
+            if head is None:
+                continue
+            span = _CHECK_SPAN_WORDS.get(kind, kind.replace("_", " "))
+            verdict = ("they agree" if chk.get("agree")
+                       else "they DISAGREE beyond rounding")
+            if chk.get("partner_table_value") is not None:
+                out.append(
+                    f"Cross-check: GACC's headline table gives "
+                    f"{cf.fmt_money(head, ccy)} for {span} and its by-country "
+                    f"table {cf.fmt_money(chk['partner_table_value'], ccy)}: "
+                    f"{verdict}.")
+            elif chk.get("computed_value") is not None:
+                # World balance only: GACC prints it, and it is also exports
+                # minus imports. Positive is a surplus in China's figures.
+                def bal(v: float) -> str:
+                    return (f"a {'surplus' if v >= 0 else 'deficit'} of "
+                            f"{cf.fmt_money(v, ccy)}")
+                out.append(
+                    f"Cross-check: GACC's headline table prints {bal(head)} for "
+                    f"{span}; exports minus imports give "
+                    f"{bal(chk['computed_value'])}: {verdict}.")
+    eur = d.get("eur") or {}
+    paths = []
+    if (eur.get("via_cny") or {}).get("value") is not None:
+        paths.append(f"{cf.fmt_money(eur['via_cny']['value'], 'EUR')} converting the yuan table")
+    if (eur.get("via_usd") or {}).get("value") is not None:
+        paths.append(f"{cf.fmt_money(eur['via_usd']['value'], 'EUR')} converting the dollar table")
+    if paths:
+        out.append("Euro context, at ECB monthly average rates: " + ", ".join(paths)
+                   + ". A conversion, not a published figure; no record is claimed in euros.")
+    if (eur.get("stored") or {}).get("value") is not None:
+        out.append(f"Euro context: {cf.fmt_money(eur['stored']['value'], 'EUR')}, "
+                   "as converted from sterling when the month was ingested.")
+    if d.get("withheld_bases"):
+        out.append("Nothing is claimed in "
+                   + " or ".join(_CURRENCY_WORDS.get(c, c) for c in d["withheld_bases"])
+                   + " for this month: GACC's headline table and its by-country "
+                   "table disagree beyond rounding, so neither is preferred.")
+    if out:
+        if footing == cf.VINTAGE_FIRST_RELEASE:
+            out.append("First-release figures throughout: each month as stored "
+                       "when it was first published, without the source's later "
+                       "revisions.")
+        elif vint.get("statement"):
+            out.append(vint["statement"])
+        if footing == cf.VINTAGE_SOURCE_CURRENT and vint.get("vintage_id") is not None:
+            out.append(
+                f"Version {vint['vintage_id']} of the series held "
+                f"(eurostat_series_vintages): Eurostat's update stamp "
+                f"{_stamp_words(vint.get('source_updated_at'), source_zone=True)}, "
+                f"read {_stamp_words(vint.get('fetched_at'))}, raw response kept "
+                f"as snapshot {vint.get('snapshot_id')} (sha256 "
+                f"{str(vint.get('content_sha256') or '')[:16]}…).")
+    return out
+
+
+def _stamp_words(iso, *, source_zone: bool = False) -> str:
+    """A stored ISO timestamp in words. Eurostat's own update stamp reads in
+    Eurostat's time zone, as on its site; a read time reads in UTC, since a
+    page is read anywhere."""
+    from datetime import datetime, timezone
+
+    if not iso:
+        return "not given"
+    try:
+        stamp = datetime.fromisoformat(str(iso))
+    except ValueError:
+        return str(iso)
+    if source_zone:
+        import eurostat_current
+        return eurostat_current.stamp_words(stamp)
+    if stamp.tzinfo is None:
+        return f"{stamp:%Y-%m-%d %H:%M}"
+    return f"{stamp.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC"
+
+
+def _first_stored_lines(vint: dict, ccy: str) -> list[str]:
+    """Beside figures from Eurostat's current series, what Meridian first
+    stored for the same months and what the stored months would have said.
+    Shown only where the two differ."""
+    import comparative_facts as cf
+    from datetime import date as _date
+
+    fs = vint.get("first_stored") or {}
+    out: list[str] = []
+    moved = False
+    for key, what in (("anchor", "this month"), ("year_earlier", "the month a year earlier")):
+        blk = fs.get(key) or {}
+        # Shown at one decimal place, so a gap that prints as 0.0% is not a
+        # difference a reader can use (and can be a euro of rounding).
+        if blk.get("pct") is None or abs(blk["pct"]) < cf.REVISION_SHOWN_MIN:
+            continue
+        moved = True
+        month = cf.fmt_month(_date.fromisoformat(blk["period"]))
+        out.append(
+            f"Meridian first stored {what} ({month}) as "
+            f"{cf.fmt_money(blk['stored'], ccy)}; Eurostat's current figure is "
+            f"{cf.fmt_money(blk['current'], ccy)} ({blk['pct'] * 100:+.1f}%).")
+    if moved and fs.get("stored_yoy_pct") is not None:
+        out.append(
+            "Against the first-stored figures the change on a year earlier "
+            f"would be {fs['stored_yoy_pct'] * 100:+.1f}%. That is not the rate "
+            "Eurostat's release gives, and it is not shown on the page.")
+    before = fs.get("twelve_before") or {}
+    if before and max(abs(before["min_pct"]), abs(before["max_pct"])) >= cf.REVISION_SHOWN_MIN:
+        # Month by month, so the range quoted on the page can be checked
+        # against each month it summarises.
+        each = ", ".join(
+            f"{cf.fmt_month(_date.fromisoformat(m['period']))} {m['pct'] * 100:+.1f}%"
+            for m in before.get("by_month") or [])
+        out.append(
+            f"Eurostat's current figures for the {before['months']} months "
+            "before, against what Meridian stored when it first read each "
+            f"month: {each}. The month itself is newer than any of them, so a "
+            "rate on it sets a first figure against revised ones.")
+    roll = fs.get("rolling_12m") or {}
+    if roll.get("pct") is not None and abs(roll["pct"]) >= cf.REVISION_SHOWN_MIN:
+        line = (f"The same 12 months summed from the months as first stored: "
+                f"{cf.fmt_money(roll['stored'], ccy)} "
+                f"({-roll['abs'] / abs(roll['current']) * 100:+.1f}% against "
+                "the current figure)")
+        if roll.get("stored_yoy_pct") is not None:
+            line += (f", {roll['stored_yoy_pct'] * 100:+.1f}% on the 12 months "
+                     "before")
+        out.append(line + ".")
+    return out
+
+
 def _replay_sql(observation_ids: list[int]) -> str | None:
     """A generic fact-checker query: pull the exact observation rows (and their
     source releases) that the figure summed. Honest and runnable by anyone with
@@ -307,6 +596,63 @@ def _replay_sql(observation_ids: list[int]) -> str | None:
     )
 
 
+def _vintage_source(detail: dict) -> list[dict]:
+    """The source entry for figures read from Eurostat's current series: the
+    request Meridian made to the Comext data service, with Eurostat's own
+    update stamp. Empty for any other finding, and for one whose month the
+    current series does not reach (its figure is from the monthly file,
+    which the observation trail already names)."""
+    v = (detail or {}).get("vintage") or {}
+    if v.get("vintage_id") is None or v.get("comparisons") != "ok" or not v.get("source_url"):
+        return []
+    from datetime import date as _date
+    import comparative_facts as cf
+
+    covers = (cf.fmt_month(_date.fromisoformat(v["covers_to"]))
+              if v.get("covers_to") else None)
+    label = (f"Comext data service, dataset {v.get('dataset') or 'DS-045409'}: "
+             "EU-27 trade with China, Hong Kong and Macao, all goods, monthly "
+             "from January 2019" + (f" to {covers}" if covers else ""))
+    if v.get("as_of"):
+        day = _date.fromisoformat(v["as_of"])
+        label += f", as published on {day.day} {cf._MONTH_NAMES[day.month - 1]} {day.year}"
+    return [{
+        "period": v.get("covers_to"),
+        "source": "Eurostat",
+        "url": v["source_url"],
+        "label": label,
+        "coverage": "the request Meridian made; the response is JSON",
+    }]
+
+
+def _vintage_replay_sql(detail: dict) -> str | None:
+    """The whole series the finding was computed from, as held: every month
+    of the version it names, up to its month, for the line's partners and
+    flows. Covers the month, its comparators and every sum."""
+    d = detail or {}
+    v = d.get("vintage") or {}
+    if v.get("vintage_id") is None or v.get("comparisons") != "ok":
+        return None
+    series = d.get("series") or {}
+    partners = (series.get("entity") or {}).get("partners") or ["CN"]
+    flows = ["import", "export"] if series.get("flow") == "balance" else [series.get("flow")]
+    anchor = (d.get("windows") or {}).get("anchor_period")
+    if not anchor or not all(isinstance(x, str) and x.isalnum() for x in partners + flows):
+        return None
+    plist = ", ".join(f"'{p}'" for p in partners)
+    flist = ", ".join(f"'{f}'" for f in flows)
+    return (
+        "SELECT v.id AS vintage_id, v.source_updated_at, v.fetched_at,\n"
+        "       r.id AS row_id, r.partner, r.flow, r.period, r.value_eur\n"
+        "  FROM eurostat_series_vintage_rows r\n"
+        "  JOIN eurostat_series_vintages v ON v.id = r.vintage_id\n"
+        f" WHERE r.vintage_id = {int(v['vintage_id'])}\n"
+        f"   AND r.partner IN ({plist}) AND r.flow IN ({flist})\n"
+        f"   AND r.period <= DATE '{anchor}'\n"
+        " ORDER BY r.period, r.flow, r.partner;"
+    )
+
+
 def build_payload(cur, finding: dict) -> dict:
     """One structured provenance payload for a finding row (id, subkind, title,
     detail, observation_ids)."""
@@ -317,17 +663,45 @@ def build_payload(cur, finding: dict) -> dict:
     # their releases via observation_ids; raw-row-based ones (hs_group_yoy) carry
     # none, so fall back to the source releases for the finding's window.
     sources = _obs_sources(cur, obs) if obs else _window_sources(cur, subkind, detail)
+    arithmetic = _arithmetic(subkind, detail)
+    # A finding whose comparisons are withheld shows the month's own figure
+    # and nothing else, so its drawer names the month's source. The earlier
+    # months behind what was computed and withheld stay cited on the finding
+    # and are listed by the query below; they are not a trail for anything
+    # the page says.
+    anchor = (detail.get("windows") or {}).get("anchor_period")
+    if (detail.get("vintage") or {}).get("comparisons") == "withheld" and anchor:
+        shown = [s for s in sources if s.get("period") == anchor]
+        if shown and len(shown) < len(sources):
+            earlier = len(sources) - len(shown)
+            for s in shown:
+                s["coverage"] = s.get("coverage") or "the month's figure"
+            sources = shown
+            arithmetic = arithmetic + [
+                f"What was computed and withheld rests on {earlier} earlier "
+                "month(s) of the stored series. Their rows are cited on the "
+                "finding and listed by the query below."]
+    # Figures read from Eurostat's current series name that series first; the
+    # observation trail after it is the months as Meridian first stored them,
+    # which the drawer compares the current figures with.
+    vintage_source = _vintage_source(detail)
+    if vintage_source:
+        for s in sources:
+            s["coverage"] = "the month as Meridian first stored it, for comparison"
+        sources = vintage_source + sources
     caveats = [
         {"code": c, "gloss": _CAVEAT_GLOSSARY.get(c, "")}
         for c in (detail.get("caveat_codes") or [])
     ]
+    replay = [q for q in (_vintage_replay_sql(detail),
+                          _replay_sql(obs) if obs else None) if q]
     return {
         "finding_id": finding["id"],
         "title": finding.get("title"),
         "sources": sources,
-        "arithmetic": _arithmetic(subkind, detail),
+        "arithmetic": arithmetic,
         "caveats": caveats,
-        "replay_sql": _replay_sql(obs) if obs else None,
+        "replay_sql": "\n\n".join(replay) if replay else None,
     }
 
 

@@ -116,12 +116,13 @@ def scrape_release(
         if not result.observations:
             # A GACC page that fetched (HTTP 200) and parsed without raising
             # but yielded ZERO observations is not a benign "no data yet"
-            # state: GACC publishes a release only once the table exists, and
-            # section 4 is the only section we parse. An empty parse almost
-            # always means the structural row detector skipped every row
-            # because the column layout drifted — _parse_section_4_by_country
-            # keeps only <tr>s with exactly the expected cell count, so one
-            # added or removed column zeroes the whole parse. Record a FAILURE
+            # state: GACC publishes a release only once the table exists. An
+            # empty parse almost always means the structural row detector
+            # skipped every row because the column layout drifted —
+            # _parse_section_4_by_country keeps only <tr>s with exactly the
+            # expected cell count, so one added or removed column zeroes the
+            # whole parse; _parse_section_1_totals returns nothing when it
+            # cannot vouch for the headline table. Record a FAILURE
             # and create NO release row, matching the Eurostat/HMRC contract of
             # never writing a release on an empty parse. A phantom release here
             # reads as "new data" to the overdue-release alert and feeds a
@@ -138,10 +139,7 @@ def scrape_release(
             if not dry_run:
                 db.finish_run(run_id, status="failed", error_message=msg)
             return
-        floor_reason = (
-            parse.section4_floor_check(result.observations, meta)
-            or parse.section56_floor_check(result.observations, meta)
-        )
+        floor_reason = parse.release_floor_check(result.observations, meta)
         if floor_reason:
             # A parse can clear the empty guard yet still be *partial* — some
             # rows dropped by column-layout drift, or a truncated preliminary
@@ -200,15 +198,32 @@ def scrape_release(
             db.finish_run(run_id, status="failed", error_message=str(e))
 
 
-def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
+def _observation_values(observations: list[dict[str, Any]]) -> dict[tuple, Any]:
+    """The values a parse yielded, keyed by the same dimensions
+    db.upsert_observations versions on. Used to tell whether two pages for
+    one release print the same figures."""
+    return {
+        (
+            o.get("period_kind"), o.get("flow"), o.get("partner_country"),
+            o.get("hs_code"), o.get("commodity_label"),
+        ): (o.get("value"), o.get("quantity"))
+        for o in observations
+    }
+
+
+def replay_gacc_snapshots(
+    dry_run: bool = False, *, outcomes: list[dict[str, Any]] | None = None,
+) -> dict[str, int]:
     """Re-parse stored GACC snapshots for URLs whose latest terminal run is
     'no_parser', persisting releases + observations for any page a
     newly-shipped parser now understands. Zero requests to GACC — the bytes
     come from `source_snapshots` (newest snapshot per URL). Built for the
     section-5/6 commodity parser backfill
-    (dev_notes/2026-07-14-gacc-commodity-highlights.md), but generic: any
-    future parser addition can reuse it instead of --force-refetch's
-    thousands of live re-fetches.
+    (dev_notes/2026-07-14-gacc-commodity-highlights.md), reused for the
+    section-1 headline totals
+    (dev_notes/2026-12-16-comparative-facts-and-published-figures.md), and
+    generic: any future parser addition can reuse it instead of
+    --force-refetch's thousands of live re-fetches.
 
     Contract: writes DB rows ONLY on a fully-successful parse (release +
     observations + a fresh 'success' scrape_run for provenance; its
@@ -221,12 +236,52 @@ def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
     URL back on the live walker's retry path every walk, churning fetches
     against a static page. Floor-fails in the summary are an investigate-by-
     hand signal. Idempotent: replayed successes are terminal, so a re-run
-    skips them (same guard as the walker)."""
+    skips them (same guard as the walker).
+
+    Dollar headline pages (section 1) are held back, counted under
+    `needs_migration` and named in the inventory, on a database whose unit
+    constraint does not yet accept their unit. Nothing is written for them
+    and their terminal state is left alone, so the replay picks them up once
+    the migration is applied.
+
+    Order of persistence. Every page is parsed first, then persisted sorted by
+    (section, currency, period, publication date, first fetch, URL). GACC
+    sometimes posts a second page for a release it has already published;
+    db.upsert_observations versions a changed value in the order it sees the
+    pages, so the later-published page must be applied last for the highest
+    `version_seen` to be the newest figure. (URL order, which this function
+    used until 2026-12-16, is UUID order and says nothing about recency.)
+
+    `outcomes`, when a list is passed, receives one dict per stored page the
+    parser recognised or tripped on — url, snapshot_id, outcome, section,
+    currency, period, release_kind, publication_date, detail — so the caller
+    can print an inventory (`format_replay_inventory`). Pages that simply
+    still have no parser are counted, not listed."""
     counts = {
         "urls_considered": 0, "parsed": 0, "persisted": 0,
         "still_no_parser": 0, "skipped_missing_title_fields": 0,
+        "currency_unit_mismatch": 0,
         "floor_failed": 0, "empty_parse": 0, "errored": 0,
+        "needs_migration": 0,
     }
+
+    def _note(url, snapshot_id, outcome, meta=None, detail=None) -> None:
+        if outcomes is None:
+            return
+        outcomes.append({
+            "url": url, "snapshot_id": snapshot_id, "outcome": outcome,
+            "section": meta.section_number if meta else None,
+            "currency": meta.currency if meta else None,
+            "period": meta.period if meta else None,
+            "release_kind": (
+                None if meta is None
+                else "preliminary_jan_feb" if meta.is_jan_feb_combined
+                else "preliminary"
+            ),
+            "publication_date": meta.publication_date if meta else None,
+            "detail": detail,
+        })
+
     import psycopg2
     with psycopg2.connect(os.environ["DATABASE_URL"]) as conn, conn.cursor() as cur:
         # Newest snapshot per URL, restricted to URLs whose most recent
@@ -246,10 +301,16 @@ def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
                 SELECT DISTINCT ON (s.url) s.url, s.id, s.content_bytes
                   FROM source_snapshots s
               ORDER BY s.url, s.fetched_at DESC
+            ),
+            first_fetch AS (
+                SELECT url, MIN(fetched_at) AS first_fetched_at
+                  FROM source_snapshots
+              GROUP BY url
             )
-            SELECT ls.url, ls.id, ls.content_bytes
+            SELECT ls.url, ls.id, ls.content_bytes, ff.first_fetched_at
               FROM terminal t
               JOIN latest_snap ls ON ls.url = t.source_url
+              JOIN first_fetch ff ON ff.url = ls.url
              WHERE t.status = 'no_parser'
           ORDER BY ls.url
             """
@@ -258,13 +319,30 @@ def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
     counts["urls_considered"] = len(rows)
     log.info("Replay: %d no_parser GACC URLs with stored snapshots", len(rows))
 
-    for url, snapshot_id, content in rows:
+    candidates: list[tuple[Any, ...]] = []
+    for url, snapshot_id, content, first_fetched_at in rows:
         try:
             result = parse.parse_html(bytes(content), url)
         except NotImplementedError:
-            # Still no parser for this page (sections 1/2/3, historical
+            # Still no parser for this page (sections 2/3, historical
             # shapes) — the existing no_parser row stays authoritative.
             counts["still_no_parser"] += 1
+            continue
+        except parse.CurrencyUnitMismatch as e:
+            # The page's title and Unit row disagree. Not persisted; listed in
+            # the inventory because, unlike the date-less titles below, this
+            # is a page the parser recognised and refused.
+            log.warning("Replay: currency/unit mismatch for %s (snapshot %d): %s",
+                        url, snapshot_id, e)
+            counts["currency_unit_mismatch"] += 1
+            if outcomes is not None:
+                outcomes.append({
+                    "url": url, "snapshot_id": snapshot_id,
+                    "outcome": "currency_unit_mismatch", "section": e.section,
+                    "currency": e.currency, "period": e.period,
+                    "release_kind": None, "publication_date": None,
+                    "detail": str(e),
+                })
             continue
         except ValueError as e:
             # 2018-era / annual-cumulative titles that omit the date or
@@ -273,7 +351,8 @@ def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
             # snapshot replay doesn't have. Verified 2026-07-14: all 183 such
             # pages are shapes we never ingest (by-trade-mode, January-December
             # annuals, Jan-2018 currency-less) — skipping loses nothing the
-            # walker didn't already terminally skip.
+            # walker didn't already terminally skip. Counted, not listed in
+            # the inventory.
             log.info("Replay: title lacks date/currency for %s (snapshot %d): %s",
                      url, snapshot_id, e)
             counts["skipped_missing_title_fields"] += 1
@@ -282,6 +361,7 @@ def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
             log.warning("Replay parse errored for %s (snapshot %d): %s",
                         url, snapshot_id, e)
             counts["errored"] += 1
+            _note(url, snapshot_id, "errored", detail=str(e))
             continue
 
         meta = result.metadata
@@ -291,41 +371,148 @@ def replay_gacc_snapshots(dry_run: bool = False) -> dict[str, int]:
                         "not persisting", url, meta.section_number,
                         meta.currency, meta.period.isoformat())
             counts["empty_parse"] += 1
+            _note(url, snapshot_id, "empty_parse", meta)
             continue
-        floor_reason = (
-            parse.section4_floor_check(result.observations, meta)
-            or parse.section56_floor_check(result.observations, meta)
-        )
+        floor_reason = parse.release_floor_check(result.observations, meta)
         if floor_reason:
             log.warning("Replay: floor rejected %s (section %d, %s, %s): %s — "
                         "not persisting", url, meta.section_number,
                         meta.currency, meta.period.isoformat(), floor_reason)
             counts["floor_failed"] += 1
+            _note(url, snapshot_id, "floor_failed", meta, detail=floor_reason)
             continue
+        candidates.append((url, snapshot_id, first_fetched_at, result))
 
+    candidates.sort(key=lambda c: (
+        c[3].metadata.section_number, c[3].metadata.currency,
+        c[3].metadata.period, c[3].metadata.is_jan_feb_combined,
+        c[3].metadata.publication_date or date.min, c[2], c[0],
+    ))
+
+    # Section 1 prints dollars in a unit the releases table refuses until
+    # db.GACC_SECTION1_UNIT_MIGRATION is applied. Without this check each
+    # dollar headline page would fail at insert: one stack trace and one
+    # 'failed' run per page, about ninety of them. Hold them back and say why,
+    # on a dry run too, so the inventory shows it before anything is written.
+    hold_section1_usd = (
+        any(c[3].metadata.section_number == 1 and c[3].metadata.currency == "USD"
+            for c in candidates)
+        and not db.gacc_section1_usd_unit_accepted()
+    )
+
+    # Values of the page already applied for each release key in this run, so
+    # a second page for the same release can be reported as agreeing or not.
+    applied: dict[tuple, dict[tuple, Any]] = {}
+    for url, snapshot_id, _first_fetched_at, result in candidates:
+        meta = result.metadata
+        if hold_section1_usd and meta.section_number == 1 and meta.currency == "USD":
+            counts["needs_migration"] += 1
+            _note(url, snapshot_id, "needs_migration", meta,
+                  detail=f"apply {db.GACC_SECTION1_UNIT_MIGRATION}, then replay again")
+            continue
         log.info("Replay: parsed %d observations from %s (section %d, %s, %s)",
                  len(result.observations), url, meta.section_number,
                  meta.currency, meta.period.isoformat())
+        effective_kind = (
+            "preliminary_jan_feb" if meta.is_jan_feb_combined
+            else "preliminary"
+        )
+        key = (meta.section_number, meta.currency, meta.period, effective_kind)
+        values = _observation_values(result.observations)
+        if key not in applied:
+            detail = None
+        elif applied[key] == values:
+            detail = "second page for this release; same figures"
+        else:
+            n_diff = sum(1 for k, v in values.items() if applied[key].get(k) != v)
+            detail = (f"second page for this release; {n_diff} figure(s) differ "
+                      f"from the page applied before it")
+        applied[key] = values
         if dry_run:
             counts["persisted"] += 1  # would-persist under --dry-run
+            _note(url, snapshot_id, "would_persist", meta, detail)
             continue
         run_id = db.start_run(url)
         try:
-            effective_kind = (
-                "preliminary_jan_feb" if meta.is_jan_feb_combined
-                else "preliminary"
-            )
             release_id = db.find_or_create_gacc_release(
                 meta, release_kind=effective_kind)
             db.upsert_observations(run_id, release_id, result.observations)
             db.finish_run(run_id, status="success")
             counts["persisted"] += 1
+            _note(url, snapshot_id, "persisted", meta, detail)
         except Exception as e:
             log.exception("Replay persist failed for %s", url)
             db.finish_run(run_id, status="failed", error_message=str(e))
             counts["errored"] += 1
+            _note(url, snapshot_id, "errored", meta, detail=str(e))
     log.info("Replay summary: %s", counts)
     return counts
+
+
+def format_replay_inventory(outcomes: list[dict[str, Any]]) -> str:
+    """Plain-text inventory of a snapshot replay: for each (section, currency),
+    which months the stored pages cover and which months inside that span are
+    missing, then every page that needs a person's eye (a second page for a
+    release, a floor rejection, an empty parse, an error). This is the count
+    of stored pages by month that sets the window any 'record' can honestly
+    be claimed over."""
+    ok = [o for o in outcomes if o["outcome"] in ("persisted", "would_persist")]
+    lines: list[str] = []
+    groups: dict[tuple, list[dict[str, Any]]] = {}
+    for o in ok:
+        groups.setdefault((o["section"], o["currency"]), []).append(o)
+    for (section, currency), items in sorted(groups.items()):
+        months = sorted({o["period"] for o in items})
+        first, last = months[0], months[-1]
+        expected = []
+        y, m = first.year, first.month
+        while (y, m) <= (last.year, last.month):
+            expected.append(date(y, m, 1))
+            y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        combined_febs = {
+            o["period"] for o in items if o["release_kind"] == "preliminary_jan_feb"
+        }
+        # A combined January-February release sits on February's row and
+        # covers January too, so that January is not a gap.
+        covered = set(months) | {date(p.year, 1, 1) for p in combined_febs}
+        missing = [p for p in expected if p not in covered]
+        lines.append(
+            f"section {section} {currency}: {len(items)} page(s), "
+            f"{len(months)} month(s), {first:%Y-%m} to {last:%Y-%m}"
+            + (f", {len(combined_febs)} combined Jan-Feb" if combined_febs else "")
+        )
+        lines.append(
+            "  missing inside that span: "
+            + (", ".join(f"{p:%Y-%m}" for p in missing) if missing else "none")
+        )
+    held = [o for o in outcomes if o["outcome"] == "needs_migration"]
+    if held:
+        months = sorted({o["period"] for o in held})
+        lines.append(
+            f"NOT STORED: {len(held)} headline totals page(s) in dollars "
+            f"({months[0]:%Y-%m} to {months[-1]:%Y-%m}). This database's unit "
+            f"constraint predates the headline table. Apply "
+            f"{db.GACC_SECTION1_UNIT_MIGRATION}, then run the replay again."
+        )
+    attention = [
+        o for o in outcomes
+        if o["outcome"] not in ("persisted", "would_persist", "needs_migration")
+        or (o["detail"] and o["outcome"] != "needs_migration")
+    ]
+    if attention:
+        lines.append("pages needing a look:")
+        for o in sorted(attention, key=lambda o: (
+            o["section"] or 0, o["currency"] or "", o["period"] or date.min, o["url"],
+        )):
+            where = (
+                f"section {o['section']} {o['currency']} {o['period']:%Y-%m}"
+                if o["period"] else "title not understood"
+            )
+            lines.append(
+                f"  {o['outcome']}: {where} — {o['url']}"
+                + (f" — {o['detail']}" if o["detail"] else "")
+            )
+    return "\n".join(lines) if lines else "nothing the parsers recognise"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -631,6 +818,145 @@ def ensure_world_aggregates_current() -> dict[str, Any]:
     return out
 
 
+def ensure_eurostat_current_totals(*, force: bool = False) -> dict[str, Any]:
+    """Read Eurostat's current headline series for EU-27 trade with China
+    when a read is due, and keep it as a new version if it differs from every
+    version held (eurostat_current.py).
+
+    Runs at the head of every `--periodic-run` and of the poller's export
+    cycle, before the analysers. It exists because Meridian reads each
+    Eurostat month once and Eurostat goes on revising: measured on 16
+    December 2026, a year-on-year rate from the stored months gave EU-27
+    imports from China up 19.2% for October 2026 where Eurostat's release
+    printed 14.8%. The EU-27 headline lines are therefore computed on the
+    series as Eurostat currently publishes it, and this keeps that series
+    current.
+
+    Cheap and polite: one small request (totals only), at most once in 20
+    hours while the version held reaches the latest ingested month, and at
+    most once in 30 minutes while it does not (eurostat_current.due).
+    Best-effort: a failed read is logged as a failed scrape_run and
+    returned, never raised; the lines then keep the last version read, or
+    give the month's figures without comparisons if none was.
+    `force=True` reads now whatever the schedule says.
+
+    Returns {'status': 'not_due' | 'no_tables' | 'stored' | 'unchanged' |
+    'failed', 'reason': ..., ...}."""
+    import eurostat_current
+
+    latest = _latest_release_period("eurostat")
+    with db.transaction() as conn, conn.cursor() as cur:
+        if not eurostat_current.tables_present(cur):
+            log.warning(
+                "Eurostat current totals: tables missing; apply %s. The "
+                "EU-27 headline lines give the month's figures without "
+                "comparisons until it is applied.", eurostat_current.MIGRATION)
+            return {"status": "no_tables", "migration": eurostat_current.MIGRATION,
+                    "reason": "tables missing"}
+        is_due, why = eurostat_current.due(cur, latest)
+    if not is_due and not force:
+        return {"status": "not_due", "reason": why}
+    out = eurostat_current.fetch_and_store()
+    out["reason"] = "forced" if (force and not is_due) else why
+    return out
+
+
+def eurostat_current_totals(*, dry_run: bool = False, force: bool = False,
+                            out_dir: str | None = None) -> str:
+    """`--eurostat-current-totals`: read Eurostat's current series now, say
+    what it holds, how it differs from the version before and from the
+    months as Meridian first stored them, then refresh the EU-27 headline
+    lines. Returns the report as text.
+
+    `dry_run`: read and compare only. Nothing is written: no snapshot, no
+    version, no run row, no finding. It needs no migration, so it is also
+    the way to look at the series before the tables exist."""
+    import eurostat_current
+
+    lines: list[str] = []
+    if dry_run:
+        parsed, sha = eurostat_current.fetch_and_parse()
+        lines.append(
+            f"Eurostat current totals (dry run, nothing written): "
+            f"{parsed.first_period:%Y-%m} to {parsed.last_period:%Y-%m}, "
+            f"{len(parsed.cells)} values, Eurostat's update stamp "
+            f"{eurostat_current.stamp_words(parsed.source_updated_at)}, "
+            f"sha256 {sha[:12]}.")
+        if parsed.empty_periods:
+            lines.append(
+                "  Months listed with no value yet: "
+                + ", ".join(f"{m:%Y-%m}" for m in parsed.empty_periods))
+        lines += eurostat_current.drift_report(eurostat_current.china_series(parsed))
+        return "\n".join(lines)
+
+    got = ensure_eurostat_current_totals(force=True)
+    status = got["status"]
+    if status == "no_tables":
+        return (f"Eurostat current totals: not read — the tables are missing. "
+                f"Apply {got['migration']} and run this again "
+                "(--dry-run reads and compares without them).")
+    if status == "failed":
+        lines.append(f"Eurostat current totals: read FAILED — "
+                     f"{got.get('error', 'no detail')}")
+    elif status == "unchanged":
+        lines.append("Eurostat current totals: the response is identical to "
+                     f"version {got['vintage_id']}, already held. Nothing added.")
+    else:
+        lines.append(f"Eurostat current totals: new version {got['vintage_id']} "
+                     f"stored ({got['rows']} values).")
+    with db.transaction() as conn, conn.cursor() as cur:
+        meta = eurostat_current.latest_vintage(cur)
+        if meta is not None:
+            lines += eurostat_current.describe_vintage(cur, meta.id)
+            current = eurostat_current.china_series_of(cur, meta.id)
+    if meta is None:
+        lines.append("No version is held, so the EU-27 headline lines give the "
+                     "month's figures without comparisons.")
+        return "\n".join(lines)
+    lines += eurostat_current.drift_report(current)
+    with _source_lock("periodic", wait=True):
+        refresh = periodic.refresh_europe_comparisons(force=force, out_dir=out_dir)
+    lines.append(refresh.summary())
+    held = periodic.europe_comparisons_warning(_latest_release_period("eurostat"))
+    if held:
+        lines.append(f"WARNING: {held}")
+    return "\n".join(lines)
+
+
+def _gacc_headline_unit_warning() -> str | None:
+    """A line for the run report while this database cannot store GACC's
+    headline totals in dollars, because db.GACC_SECTION1_UNIT_MIGRATION has
+    not been applied. Said on every run, so that it is read before the next
+    GACC release and not on the morning of it. None once it is applied."""
+    try:
+        if db.gacc_section1_usd_unit_accepted():
+            return None
+    except Exception:
+        log.exception("GACC unit-constraint check failed (continuing)")
+        return None
+    return ("WARNING: GACC's headline totals in dollars cannot be stored by "
+            f"this database yet. Apply {db.GACC_SECTION1_UNIT_MIGRATION} "
+            "before the next GACC release.")
+
+
+def _eurostat_current_step(where: str) -> str | None:
+    """The guarded call both export cycles make. Returns a line for the run
+    report when the read failed (a human should know the lines may be
+    resting on an old version), else None."""
+    try:
+        got = ensure_eurostat_current_totals()
+    except Exception as exc:
+        log.exception("Eurostat current totals refresh failed (continuing)")
+        return f"Eurostat current series: read FAILED — {exc}"
+    if got["status"] in ("stored", "unchanged"):
+        log.info("Eurostat current totals (%s): %s", where, got)
+    if got["status"] == "failed":
+        return ("Eurostat current series: read FAILED — "
+                f"{got.get('error', 'no detail')}. The EU-27 lines keep the "
+                "last version read.")
+    return None
+
+
 def scrape_hmrc(
     period: date,
     country_ids: tuple[int, ...] | None = None,
@@ -721,17 +1047,36 @@ def scrape_hmrc(
 
 
 def _latest_release_period(source: str) -> date | None:
-    """The most recent releases.period for `source`, or None if it has none."""
+    """The most recent month of `source` that has arrived, or None if none
+    has. For GACC a month held only as headline totals (section 1) has not
+    arrived: see db.month_arrival_predicate."""
     with db.transaction() as conn, conn.cursor() as cur:
-        cur.execute("SELECT MAX(period) FROM releases WHERE source = %s", (source,))
+        cur.execute(
+            "SELECT MAX(period) FROM releases WHERE source = %s AND "
+            + db.month_arrival_predicate(), (source,))
         row = cur.fetchone()
     return row[0] if row else None
 
 
 def _count_gacc_releases() -> int:
+    """Every GACC release row, headline totals included: a headline page is
+    new data (the GACC track's quiet refresh picks it up) even though it
+    does not make its month "arrived" (db.month_arrival_predicate)."""
     with db.transaction() as conn, conn.cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM releases WHERE source = 'gacc'")
         return cur.fetchone()[0]
+
+
+def _gacc_headline_only_note() -> str:
+    """A clause for the walk's log line when the newest GACC month is held
+    only as headline totals, else ''. The line reaches the Chat space
+    verbatim, and without this "fetched 2 new releases" beside a page that
+    has not moved on reads as a fault."""
+    month = db.gacc_headline_only_month()
+    if month is None:
+        return ""
+    return (f"; for {month:%Y-%m} only the headline totals table is held so "
+            "far: the by-country table is still to come")
 
 
 def _failed_gacc_runs_since(since: datetime) -> list[str]:
@@ -1026,7 +1371,9 @@ def _probe_gacc(today: date, started: float, *, fast: bool) -> str:
         error = " | ".join(failures)
     elif added > 0:
         result, notes, error = (
-            "new_data", f"fetched {added} new releases" + cn_note, None)
+            "new_data",
+            f"fetched {added} new releases" + _gacc_headline_only_note() + cn_note,
+            None)
     else:
         result, notes, error = (
             "no_change",
@@ -1211,9 +1558,15 @@ def _poll_periodic_cycle(skip_llm: bool) -> str:
                 log.info("World-aggregates refresh (from poll): %s", wa)
         except Exception:
             log.exception("World-aggregates refresh failed (continuing)")
+        # Eurostat's current series, so the new month's EU-27 lines are
+        # computed against it. On a release morning the data service often
+        # does not carry the new month yet: the lines then give the month's
+        # figures without comparisons (run_periodic's summary says so), and
+        # the Routine's next --periodic-run asks again and refreshes them.
+        failed = _eurostat_current_step("from poll")
         result = periodic.run_periodic(force=False, skip_llm=skip_llm)
     log.info("periodic-run (from poll): %s", result.reason)
-    return result.summary()
+    return "\n".join(x for x in (result.summary(), failed) if x)
 
 
 def source_poll(sources: list[str] | tuple[str, ...] | None = None,
@@ -1344,6 +1697,21 @@ def main() -> None:
                         "tracked by active hs_groups (or pass --hs-prefix to "
                         "override). Populates eurostat_world_aggregates — the "
                         "denominator for the partner_share analyser.")
+    p.add_argument(
+        "--eurostat-current-totals", action="store_true",
+        help=(
+            "Read Eurostat's CURRENT monthly series for EU-27 trade with "
+            "China, Hong Kong and Macao (all goods, from January 2019) in "
+            "one small request, keep it as a new version if it differs from "
+            "every version held, print what changed and how far the series "
+            "sits from the months as first stored, then recompute the "
+            "EU-27 headline lines and rebuild the portal snapshot if any "
+            "changed. Append-only and idempotent. --periodic-run does this "
+            "by itself when a read is due; use this to read now. With "
+            "--dry-run: read and compare only, write nothing. With --force: "
+            "recompute and rebuild even if nothing changed."
+        ),
+    )
     p.add_argument("--hmrc-period", type=_parse_period, metavar="YYYY-MM",
                    help="Fetch one HMRC OTS slice for the given period (UK trade with "
                         "non-EU partners CN+HK+MO by default; pre-requires GBP/EUR FX "
@@ -1384,11 +1752,37 @@ def main() -> None:
                             "gacc-aggregate-yoy",
                             "gacc-bilateral-aggregate-yoy",
                             "gacc-commodity-yoy", "partner-share",
-                            "trade-balance", "china-all-goods-share", "llm-framing"],
+                            "trade-balance", "china-all-goods-share",
+                            "comparative-facts", "llm-framing"],
                    help="Run a deterministic anomaly pass over already-ingested data, "
                         "or 'llm-framing' to generate per-hs-group lead scaffolds "
                         "(anomaly summary + 2-3 picked hypotheses + corroboration steps; "
                         "consumes existing deterministic findings)")
+    p.add_argument("--facts-anchors", type=int, default=2, metavar="N",
+                   help="For --analyse comparative-facts: how many of each line's "
+                        "most recent months to cover (default 2: the latest month "
+                        "and the one before). Use a larger number to backfill, or "
+                        "12 with --facts-dry-run to count a year of releases.")
+    p.add_argument("--facts-dry-run", action="store_true",
+                   help="For --analyse comparative-facts: compute and print the "
+                        "counts per month (lines, stored facts, notable facts by "
+                        "kind, lines that would reach the 'unusual' list) and the "
+                        "GACC labels and headline-table months held. Writes nothing. "
+                        "This is the calibration step for the thresholds.")
+    p.add_argument("--brief-dry-run", action="store_true",
+                   help="Compute the comparative facts in memory and print what "
+                        "both tabs would say first: the five lines, the fixed "
+                        "places, the unusual list, the drivers split, the swings "
+                        "since the last read and the release preview, then a "
+                        "month-by-month count of the unusual list. Writes nothing "
+                        "and stores no finding. Use it to read the wording and "
+                        "check the selection rules on real data.")
+    p.add_argument("--brief-months", type=int, default=12, metavar="N",
+                   help="For --brief-dry-run: months in the calibration table "
+                        "(default 12).")
+    p.add_argument("--brief-period", type=str, default=None, metavar="YYYY-MM",
+                   help="For --brief-dry-run: the month to print instead of the "
+                        "latest held.")
     p.add_argument("--llm-model", metavar="NAME", default=None,
                    help=f"Ollama model name for --analyse llm-framing. Default: "
                         f"{llm_framing.DEFAULT_OLLAMA_MODEL}")
@@ -2050,9 +2444,17 @@ def main() -> None:
                 log.info("World-aggregates refresh: %s", wa)
         except Exception:
             log.exception("World-aggregates refresh failed (continuing)")
+        # Read Eurostat's current series if a read is due, before the
+        # analysers: the EU-27 headline lines are computed on it. Guarded
+        # the same way.
+        europe_lines: list[str] = []
+        fetch_failed = _eurostat_current_step("periodic-run")
+        if fetch_failed:
+            europe_lines.append(fetch_failed)
         # Serialised with the fast poller's cycle (see SOURCE_LOCK_KEYS): if
         # the poller is mid-cycle for a just-landed Eurostat month, wait for
         # it and then no-op on the already-published period.
+        europe_refresh = None
         with _source_lock("periodic", wait=True):
             result = periodic.run_periodic(
                 force=args.force,
@@ -2062,6 +2464,21 @@ def main() -> None:
                 skip_llm=args.skip_llm,
                 generate_takes=args.portal_takes,
             )
+            if not result.action_taken:
+                # Nothing new for the main cycle, which would have recomputed
+                # every line. The EU-27 lines may still need it: a version of
+                # Eurostat's series read since they were computed (the month
+                # arriving in the data service after the monthly file, or a
+                # revision). Findings only here; the snapshot waits until the
+                # GACC track has run, so one run builds at most one.
+                try:
+                    europe_refresh = periodic.refresh_europe_comparisons(
+                        out_dir=args.export_dir, rebuild=False)
+                    log.info("eurostat-current refresh: %s", europe_refresh.reason)
+                except Exception as exc:
+                    log.exception("Eurostat current-series refresh failed (continuing)")
+                    europe_lines.append(
+                        f"Eurostat current series: refresh FAILED — {exc}")
         log.info("periodic-run: %s", result.reason)
         # The GACC track piggybacks on the same daily invocation so the
         # Routine needs no new step: a fresh GACC period (or the
@@ -2071,6 +2488,7 @@ def main() -> None:
         # (track='gacc') for --periodic-history. Deliberately NOT forced by
         # --force: forcing a main rerun shouldn't churn the GACC page
         # (use --gacc-update-run --force for that).
+        gacc_result = None
         try:
             gacc_result = periodic.run_gacc_update(
                 force=False, out_dir=args.export_dir,
@@ -2082,11 +2500,44 @@ def main() -> None:
                 f"GACC update: cycle FAILED — {exc} "
                 "(see `python scrape.py --periodic-history`)"
             )
+        if europe_refresh is not None and europe_refresh.needs_snapshot:
+            if gacc_result is not None and gacc_result.portal_dir:
+                # The GACC track rebuilt the whole one-blob snapshot after
+                # the EU-27 findings changed, so it already holds them.
+                europe_refresh.needs_snapshot = False
+                europe_refresh.snapshot_covered_by = gacc_result.bundle_dir
+            else:
+                try:
+                    europe_refresh = periodic.snapshot_europe_refresh(
+                        europe_refresh, out_dir=args.export_dir)
+                except Exception:
+                    log.exception("Snapshot after the Eurostat refresh failed")
+                    europe_refresh.snapshot_attempted = True
+        if europe_refresh is not None and europe_refresh.action_taken:
+            europe_lines.append(europe_refresh.summary())
+        if not result.action_taken:
+            # run_periodic carries this warning itself when it writes an
+            # export; on a no-op it prints no warnings, and the state can
+            # last from a release morning until Eurostat's data service
+            # catches up.
+            try:
+                held = periodic.europe_comparisons_warning(
+                    _latest_release_period("eurostat"))
+            except Exception:
+                log.exception("EU-27 comparisons check failed")
+                held = None
+            if held:
+                europe_lines.append(f"WARNING: {held}")
         # Human-readable per-run report for the scheduling layer (the
         # Routine agent) to surface — and, when a briefing was generated,
         # the exact manual `--upload-to-drive` command (we don't auto-publish).
         print(result.summary())
+        for line in europe_lines:
+            print(line)
         print(gacc_summary)
+        unit_warning = _gacc_headline_unit_warning()
+        if unit_warning:
+            print(unit_warning)
         # Then the findings path on its own final line, so a brittle wrapper
         # can still capture it (empty string on a no-op).
         print(result.findings_path or "")
@@ -2222,6 +2673,32 @@ def main() -> None:
         log.info("China all-goods share analysis: %s", counts)
         return
 
+    if args.brief_dry_run:
+        # What both tabs would say first, from facts computed in memory.
+        # Read connections only; no finding is stored.
+        import release_brief
+        period = None
+        if args.brief_period:
+            y, m = args.brief_period.split("-")
+            period = date(int(y), int(m), 1)
+        print(release_brief.dry_run_report(months=args.brief_months, period=period))
+        return
+
+    if args.analyse == "comparative-facts":
+        # Records, streaks, counts above a round number, two-year change and
+        # the running total against the record year, for every monthly line
+        # held, in the currency each source publishes. One finding per
+        # (line, month) under subkind 'comparative_facts'.
+        import comparative_facts
+        counts = comparative_facts.detect_comparative_facts(
+            anchors=args.facts_anchors, dry_run=args.facts_dry_run,
+        )
+        if args.facts_dry_run:
+            print(comparative_facts.format_dry_run(counts))
+        else:
+            log.info("comparative-facts analysis: %s", counts)
+        return
+
     if args.analyse == "llm-framing":
         counts = llm_framing.detect_llm_framings(
             group_names=args.hs_group,
@@ -2318,6 +2795,11 @@ def main() -> None:
                         dry_run=args.dry_run)
         return
 
+    if args.eurostat_current_totals:
+        print(eurostat_current_totals(dry_run=args.dry_run, force=args.force,
+                                      out_dir=args.export_dir))
+        return
+
     if args.eurostat_world_aggregates_period:
         # If the user didn't pass --hs-prefix, derive from active hs_groups
         # so we only aggregate what the analysers care about.
@@ -2338,8 +2820,10 @@ def main() -> None:
         return
 
     if args.gacc_replay_snapshots:
-        counts = replay_gacc_snapshots(dry_run=args.dry_run)
+        outcomes: list[dict[str, Any]] = []
+        counts = replay_gacc_snapshots(dry_run=args.dry_run, outcomes=outcomes)
         print(f"Replay summary: {counts}")
+        print(format_replay_inventory(outcomes))
         return
 
     run_scrape(

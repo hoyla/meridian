@@ -65,6 +65,20 @@ because intra-EU trade dwarfs extra-EU trade for most products;
 Soapbox-style "China's share of EU imports of Y" colloquially
 means "of *extra-EU* imports of Y".
 
+### First figure / revised figure
+A **first figure** is a source's first published value for a month. A
+**revised figure** is what the source publishes for the same month
+later. GACC's monthly release is a first figure, and each GACC month
+is kept as first released. Eurostat goes on revising for years:
+measured on 16 December 2026, its current figures for EU-27 imports
+from China stood 3% to 6% above what had been stored for 2025 and for
+January to July 2026. A release-day rate sets a first figure against
+revised earlier months. For each month from January to July 2026 a
+rate built that way is 3 to 6 points lower than the rate Eurostat's
+revised series gives. See
+[Footing](#footing), [Current series (Eurostat)](#current-series-eurostat) and
+[methodology.md §7](methodology.md#revised-figures-and-first-figures-measured-2026-12-16).
+
 ### HS-code (Harmonized System)
 The international tariff classification standard, hierarchical:
 HS-2 (chapter, e.g. 87 = vehicles), HS-4 (heading, 8703 = motor
@@ -129,6 +143,36 @@ Surfaces the Soapbox-style "qty share > value share" pattern
 when China is shipping cheaper-per-kg than the rest-of-world
 average.
 
+### Printed rate / computed rate
+A **printed rate** is a percentage change the source publishes
+itself. GACC prints year-on-year and month-on-month changes in its
+[headline table](#headline-table-gacc-section-1), and cumulative
+year-on-year changes by partner in its by-country table. A **computed
+rate** is one worked out from the figures held. The two differ by
+rounding, and by more when the source has revised an earlier month
+that is held as first published. Cards and lines say which one they
+show, and a comparison of rates across months ("the fastest since")
+uses one basis for every month in it. GACC prints no monthly rate by
+partner and none for the balance, so those are always computed. For
+the world totals it prints one, and where that is not held for the
+month the line says the printed rate is missing; it does not say
+that GACC prints none. Eurostat's release table is not
+parsed: EU-27 rates are computed on
+[Eurostat's current series](#current-series-eurostat), which
+reproduced the rates printed in its release of 16 December 2026.
+
+### Record ("highest since", "lowest since")
+A record on these pages is a statement about the months held, in the
+currency the source published, and the line gives both: "the highest
+since March 2021", or "the highest in data held since January 2019".
+GACC series are held from January 2019. GACC's EU series starts in
+March 2020: its EU figures exclude the UK from February 2020, and
+January and February 2020 were published as one combined figure. The
+EU-27 and UK headline series are compared from January 2019. No record is claimed in euros
+on a GACC line, because a record in euros can come from the exchange
+rate alone. A window shorter than 36 months is not worded as a
+record. See [Comparative fact](#comparative-fact).
+
 ### Single-month / 2-month / 12mo-rolling / YTD YoY
 Four operators the tool emits per hs_group_yoy finding:
 - **12mo rolling**: SUM(last 12 months) vs SUM(prior 12 months).
@@ -192,13 +236,19 @@ register "Jan-Apr trade +N%".
 China's customs agency. The English-side site
 `english.customs.gov.cn` publishes monthly bulletins as HTML
 release pages with section-numbered tables. The tool ingests
-section 4 (by country/region). Currency CNY or USD per release;
+section 1 (the [headline table](#headline-table-gacc-section-1),
+added 2026-12-16), section 4 (by country/region) and sections 5 and 6
+(exports and imports by commodity). Currency CNY or USD per release;
 valuation FOB.
 
 ### Eurostat Comext
 The EU's external-trade statistics. Bulk monthly `.7z` files at
 `ec.europa.eu/eurostat`. One CN8 row per `(reporter, partner,
 flow, stat_procedure, product)`. EUR-native; CIF on imports.
+Each month's file is read once. The EU-27 totals for trade with
+China, Hong Kong and Macao are also read as a whole monthly series
+from Eurostat's Comext data service (dataset DS-045409; added
+2026-12-17); see [Current series (Eurostat)](#current-series-eurostat).
 
 ### HMRC OTS (Overseas Trade Statistics)
 UK customs declarations of trade with all partners, via the
@@ -248,7 +298,21 @@ The specific classification of a finding. Currently emitted:
 - `gacc_aggregate_yoy{,_import}` — non-EU bloc partner aggregates
 - `gacc_bilateral_aggregate_yoy{,_import}` — EU bloc + single-country GACC partners
 - `partner_share{,_export}` — China's share of EU-27 extra-EU imports/exports per HS group
+- `comparative_facts` — records, runs, ranks and thresholds for every monthly line held (see [Comparative fact](#comparative-fact))
 - `narrative_hs_group` — LLM lead scaffold (leads only, not in the headline findings)
+
+### Arrived (GACC month)
+A GACC month has arrived when a table other than the
+[headline table](#headline-table-gacc-section-1) is held for it, in
+practice the by-country table. GACC can publish the headline table
+first. On its own a headline page does not end the release-day
+poller's watch for the month, send the reporter email or move the
+GACC page to the new month: it is logged as new data with a note that
+the by-country table is still to come. One rule,
+`db.month_arrival_predicate()`, is applied wherever the newest GACC
+month is read.
+See [architecture.md §The GACC-update track](architecture.md#the-gacc-update-track-second-release-track-2026-07-05),
+"When a GACC month has arrived".
 
 ### Brief / findings document <!--web-hide-->
 <!-- web-hide: documents the docx-bundle file 02_Findings.md; meaningless on the web portal. Kept here for the bundle/GitHub glossary. -->
@@ -273,6 +337,41 @@ the brief's methodology footer. **Per-finding-variable** caveats
 `low_kg_coverage`, etc.) ride on each finding's `caveat_codes`
 array and surface inline.
 See [methodology.md §3](methodology.md#3-caveats-reference).
+
+### Comparative fact
+A comparison that says how unusual a figure is: the highest since a
+named month, the sixth rise in a row, the fourth month above a round
+number, the year so far against the record year. Computed for every
+monthly line held and stored as one [finding](#finding) per line per
+month (subkind `comparative_facts`), so a claim on a page cites the
+rows it was computed from. Every claim states its window and its
+currency, and every finding states its [footing](#footing). The
+[release in five lines](#release-in-five-lines), the GACC cards, the
+"unusual this month" list and the [release preview](#release-preview)
+are read from these findings.
+See [methodology.md §1 → `comparative_facts`](methodology.md#comparative_facts).
+
+### Coverage ledger
+Four append-only CSV files in `reference/coverage_ledger/` that log
+the facts news organisations and the statistical offices published
+after each release, and score each one against the page a reporter
+could see at the time (yes, partly, no). It is reviewed by class of
+story, so that it shows which kinds of fact the pages miss and does
+not become a list of single misses to patch.
+`python scripts/coverage_ledger.py check` validates the files and
+`summary` prints the scores by class.
+See [coverage-ledger.md](coverage-ledger.md).
+
+### Current series (Eurostat)
+Eurostat's whole monthly series for EU-27 trade with China, Hong Kong
+and Macao (all goods, from January 2019), as its Comext data service
+publishes it on one day. Each distinct response is kept as a dated
+**version** (`eurostat_series_vintages`, append-only, one version per
+content hash). The Full briefing's EU-27 headline lines are computed
+on the latest version and name its date. The monthly observations,
+read once from each month's bulk file, are not changed by it. See
+[First figure / revised figure](#first-figure--revised-figure) and
+[architecture.md §Eurostat's current series](architecture.md#eurostats-current-series-2026-12-17).
 
 ### Expectation axis (none_expected / due / overdue)
 Whether a source's data for a candidate period is *due yet*, derived
@@ -303,6 +402,31 @@ Every quotable number carries a
 is the row's primary key. Stable across re-runs of the analyser —
 when a finding revises, the new value gets a fresh id and the
 old one is superseded but remains queryable.
+
+### Footing
+What the months behind a [comparative fact](#comparative-fact) are,
+recorded on the finding as `detail.vintage`: `first_release` (GACC:
+each month from its own release page), `source_current` (EU-27:
+[Eurostat's current series](#current-series-eurostat) as published on
+a named date) or `first_stored` (UK: each month as stored when it was
+first read; how far HMRC has revised since has not been measured). An
+EU-27 finding whose month the current series does not reach yet has
+its comparisons **withheld**: the page gives the month's own figure
+and no rate, record, run, running total or threshold. The withheld
+values stay in the finding, marked, for audit.
+See [methodology.md §7](methodology.md#revised-figures-and-first-figures-measured-2026-12-16).
+
+### Headline table (GACC section 1)
+GACC's table 1, "China's Total Export & Import Values": total trade,
+exports, imports and the balance, for the month and for the year so
+far, with GACC's own month-on-month and year-on-year changes. Its
+dollar edition is the figure wire services lead with. Its parser was
+added on 2026-12-16 and keeps GACC's printed rates beside each value. It
+prints dollars in units of 100 million, where the by-country and
+commodity tables print dollars in units of 1 million (yuan is in
+units of 100 million in every table). A headline page alone does not
+mean the month has [arrived](#arrived-gacc-month).
+See [methodology.md §0](methodology.md#gacc--general-administration-of-customs-of-the-peoples-republic-of-china).
 
 ### HS group
 A journalist-editable cluster of HS-code patterns that the
@@ -367,6 +491,25 @@ Provenance: the Eurostat "G.3 Trade in goods Publication Calendar" PDF
 the reference month ends) and the HMRC OTS release calendar (~6-week
 lag, usually a few days ahead of Eurostat for the same month). Lives in
 `release_calendar.py`.
+
+### Release in five lines
+The block at the top of each portal tab (added 2026-12-16): five
+labelled lines of plain sentences, each read from
+[comparative-facts](#comparative-fact) findings and citing them. On
+the GACC page they are Total, Balance, Europe, Drivers and Next, and
+they give GACC's published figure in dollars first. On the Full
+briefing they are Total, Balance, UK, Drivers and Next, for EU-27 and
+UK trade with China alone, which is the scope of Eurostat's monthly
+headline and HMRC's country total.
+
+### Release preview
+The block that says, before the next release, what the next figure
+would have to be for something to become true: a record, a rise
+turning into a fall, the year's total passing the record year. The
+thresholds are arithmetic on figures already held.
+They are not forecasts, and the block says so. It also lists known
+distortions, such as the date of Lunar New Year against the year
+before and GACC's combined January-February release.
 
 ### Predictability badge
 🟢 / 🟡 / 🔴 next to each HS group heading in the brief.

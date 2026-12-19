@@ -85,7 +85,8 @@ def env(clean_db, test_db_url, monkeypatch):
     2026-11 (candidate 2026-12, due ~13 Jan → quiet). Every outward-facing
     step mocked, calls recorded."""
     calls = {"eurostat": 0, "hmrc": 0, "gacc_index": 0, "periodic": 0,
-             "gacc_update": 0, "notify": 0, "email": 0, "wa": 0}
+             "gacc_update": 0, "notify": 0, "email": 0, "wa": 0,
+             "current": 0, "order": []}
     for source, period in (("eurostat", date(2026, 9, 1)),
                            ("hmrc", date(2026, 10, 1)),
                            ("gacc", date(2026, 11, 1))):
@@ -115,6 +116,7 @@ def env(clean_db, test_db_url, monkeypatch):
 
     def _periodic(**k):
         calls["periodic"] += 1
+        calls["order"].append("periodic")
         assert k.get("generate_takes") in (None, False)  # never paid takes
         return _Res()
     monkeypatch.setattr(periodic, "run_periodic", _periodic)
@@ -123,6 +125,13 @@ def env(clean_db, test_db_url, monkeypatch):
         calls["wa"] += 1
         return {"filled": []}
     monkeypatch.setattr(scrape, "ensure_world_aggregates_current", _wa)
+
+    def _current(**k):
+        # Eurostat's current series: read before the analysers run.
+        calls["current"] += 1
+        calls["order"].append("current")
+        return {"status": "unchanged", "vintage_id": 1, "reason": "test"}
+    monkeypatch.setattr(scrape, "ensure_eurostat_current_totals", _current)
 
     def _gacc_update(**k):
         calls["gacc_update"] += 1
@@ -184,6 +193,9 @@ def test_new_eurostat_month_runs_the_export_cycle_then_notifies(env, monkeypatch
     assert env["wa"] == 1 and env["periodic"] == 1 and env["notify"] == 1
     assert env["gacc_update"] == 0
     assert "periodic: fired" in out
+    # Eurostat's current series is read first, so the new month's EU-27
+    # lines are computed against it.
+    assert env["order"] == ["current", "periodic"]
     # Candidate has advanced to 2026-11 (formula date mid-Jan) → quiet.
     later = RELEASE_MORNING + timedelta(minutes=15)
     assert "eurostat-poll: quiet" in scrape.source_poll(now=later)
@@ -201,6 +213,35 @@ def test_export_cycle_failure_does_not_stop_the_notifier(env, monkeypatch):
     out = scrape.source_poll(now=RELEASE_MORNING)
     assert "periodic-run failed: analyser crashed" in out
     assert env["notify"] == 1
+
+
+def test_a_failed_read_of_eurostats_series_is_reported_and_stops_nothing(env, monkeypatch):
+    def _landed(*a, **k):
+        _seed(env["url"], "eurostat", date(2026, 10, 1))
+        return scrape.IngestOutcome(status="success", rows=1)
+    monkeypatch.setattr(scrape, "scrape_eurostat", _landed)
+    monkeypatch.setattr(
+        scrape, "ensure_eurostat_current_totals",
+        lambda **k: {"status": "failed", "error": "HTTP 503", "reason": "test"})
+    out = scrape.source_poll(now=RELEASE_MORNING)
+    assert env["periodic"] == 1 and env["notify"] == 1
+    assert "periodic: fired" in out
+    assert ("Eurostat current series: read FAILED — HTTP 503. The EU-27 lines "
+            "keep the last version read.") in out
+
+
+def test_a_crash_in_the_read_of_eurostats_series_stops_nothing(env, monkeypatch):
+    def _landed(*a, **k):
+        _seed(env["url"], "eurostat", date(2026, 10, 1))
+        return scrape.IngestOutcome(status="success", rows=1)
+
+    def _boom(**k):
+        raise RuntimeError("tables locked")
+    monkeypatch.setattr(scrape, "scrape_eurostat", _landed)
+    monkeypatch.setattr(scrape, "ensure_eurostat_current_totals", _boom)
+    out = scrape.source_poll(now=RELEASE_MORNING)
+    assert env["periodic"] == 1
+    assert "Eurostat current series: read FAILED — tables locked" in out
 
 
 def test_recent_routine_check_holds_the_poller_back(env):

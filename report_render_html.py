@@ -143,6 +143,36 @@ def _gloss_anchor(term: str) -> str:
     return f"gloss-{slug}"
 
 
+def _github_slug(heading: str) -> str:
+    """The anchor GitHub gives a Markdown heading: lower-cased, everything but
+    letters, digits, underscores, hyphens and spaces dropped, and each space
+    turned into a hyphen. docs/glossary.md links its own terms this way
+    (`[Footing](#footing)`), because the file is also read on GitHub."""
+    return re.sub(r"[^\w\- ]", "", heading.strip().lower()).replace(" ", "-")
+
+
+_GLOSS_IN_PAGE_LINK_RE = re.compile(r'<a href="#([^"]+)">(.*?)</a>', re.S)
+
+
+def _gloss_relink(body_html: str, ids: dict[str, str]) -> str:
+    """Re-point a definition's links to other terms at this page's ids.
+
+    The source file's own cross-links are GitHub heading anchors
+    (`#release-calendar`); on this page the term's id is `gloss-…`. Left as
+    written, such a link matched no element, and the click fell through to
+    the tab router, which showed the Briefing tab (seen in a browser,
+    2026-12-17). A link to a term that is not on this page (a web-hidden
+    one) keeps its text and loses its link. Links already written against
+    this page's ids (`#gloss-…`, `#tab-…`) are left alone."""
+    def sub(m: "re.Match[str]") -> str:
+        target = html.unescape(m.group(1))
+        if target.startswith(("gloss-", "tab-")):
+            return m.group(0)
+        dest = ids.get(target)
+        return f'<a href="#{dest}">{m.group(2)}</a>' if dest else m.group(2)
+    return _GLOSS_IN_PAGE_LINK_RE.sub(sub, body_html)
+
+
 def _sparkline_svg(chart_data, w: int = 150, h: int = 36) -> str:
     """Inline-SVG sparkline from any ChartData series. No axes — a
     glanceable vital sign. Last point marked."""
@@ -699,12 +729,106 @@ def _prov_details(payload: dict | None, summary_inner: str,
     )
 
 
-def _indicator_card(ind: Indicator, payloads: dict | None = None) -> str:
+class _ProvScope:
+    """The provenance drawers of one tab panel.
+
+    The computed blocks cite one finding from several places (the five
+    lines, the fixed-places table, the preview, the since-last table), and a
+    comparative_facts drawer runs to several kilobytes. Baking it at every
+    citation roughly quadrupled the page. So within a panel a finding's
+    drawer is baked once, at its first citation; each later citation is a
+    link that opens that drawer (the portal script opens a linked
+    <details>; without script the link still lands on it). No token is left
+    without a route to its sources."""
+
+    def __init__(self, payloads: dict | None, prefix: str) -> None:
+        self.payloads = payloads or {}
+        self.prefix = prefix
+        self.anchors: dict[int, str] = {}
+
+
+def _prov_tokens(fids, prov, *, summary_class: str = "mover-prov",
+                 trailing: str = "") -> str:
+    """Citation tokens for one or more findings as ONE no-JS drawer.
+
+    A line built from several findings (one of the five opening lines, a card
+    showing a published figure beside its euro conversion) cites all of them:
+    every token sits in the summary line and each finding's provenance opens
+    under its own sub-heading in the panel, rather than a drawer stacked per
+    token. `prov` is the payloads dict, or a `_ProvScope`, in which case a
+    finding already given its drawer in this panel is cited as a link to it.
+    `trailing` is extra summary text after the tokens (a card's "· GACC · as
+    of ..."). Falls back to plain tokens when no cited finding has a baked
+    payload, and to '' when there is nothing to cite."""
+    scope = prov if isinstance(prov, _ProvScope) else None
+    payloads = scope.payloads if scope is not None else (prov or {})
+    seen: list[int] = []
+    for f in fids or []:
+        if f is not None and f not in seen:
+            seen.append(f)
+    if not seen:
+        return ""
+
+    def ref(f: int) -> str:
+        return (f'<a class="prov-ref" href="#{scope.anchors[f]}" title="Open '
+                "this finding’s sources and arithmetic, at its first citation "
+                f'on this tab"><span class="token">finding/{int(f)}</span>'
+                '<span class="prov-up" aria-hidden="true">↑</span></a>')
+
+    # Tokens stay in citation order: a finding already given its drawer in
+    # this panel is a link to it, the others open here.
+    cites: list[str] = []
+    bodies: list[str] = []
+    baked: list[int] = []
+    fresh = [f for f in seen if scope is None or f not in scope.anchors]
+    for f in seen:
+        if f not in fresh:
+            cites.append(ref(f))
+            continue
+        cites.append(f'<span class="token">finding/{int(f)}</span>')
+        payload = payloads.get(str(f))
+        body = _prov_body(payload)
+        if not body:
+            continue
+        baked.append(f)
+        if len(fresh) > 1:
+            # The stored title runs on into the finding's facts; its first
+            # clause (the line and the month) is the sub-heading.
+            title = str((payload or {}).get("title") or "").split(":")[0]
+            head = f"finding/{int(f)}" + (f" · {html.escape(title)}" if title else "")
+            body = f'<div class="prov-fid">{head}</div>{body}'
+        bodies.append(f'<div class="prov-one">{body}</div>')
+    if not bodies:
+        return f'<div class="{summary_class}">{" ".join(cites)}{trailing}</div>'
+    id_attr = ""
+    if scope is not None:
+        anchor = f"prov-{scope.prefix}-{int(baked[0])}"
+        id_attr = f' id="{anchor}"'
+        for f in baked:
+            scope.anchors[f] = anchor
+    # The last token and the disclosure triangle form one unbreakable unit,
+    # as in _prov_details.
+    tri = '<span class="prov-tri" aria-hidden="true"></span>'
+    summary = " ".join(cites[:-1] + [f'<span class="prov-cite">{cites[-1]}{tri}</span>'])
+    return (f'<details class="prov"{id_attr}><summary class="{summary_class}">'
+            f'{summary}{trailing}</summary><div class="prov-body">'
+            f'{"".join(bodies)}</div></details>')
+
+
+def _indicator_card(ind: Indicator, payloads: dict | None = None, *,
+                    published: bool = False,
+                    scope: "_ProvScope | None" = None) -> str:
     """One KPI card, consolidated template (2026-06-24): a bold ALL-CAPS kicker,
     a very-big value (the donut for the share card), a quite-big %-change when
     there's a delta, a standard-size description + China-only line, an optional
     sparkline, and the finding/source/month line. Only the value and %-change
-    are large — everything else is the small 'findings' size."""
+    are large — everything else is the small 'findings' size.
+
+    `published` is the GACC strip's published-figure-first form (review of
+    15 December 2026): the card can carry two growth rates, so the rate under
+    the face shows its label (`delta.label`), each part of the note sits on a
+    line of its own, and every finding the card draws on is cited, not only
+    the first. `scope` is the panel's drawer registry (see _ProvScope)."""
     # Provenance line: finding token · source · month. The source names the
     # origin (Eurostat / HMRC / GACC); the as-of is the data month, not a raw
     # ISO day (which misreads as the 1st — Lisa, 2026-06-22). Becomes a no-JS
@@ -727,9 +851,16 @@ def _indicator_card(ind: Indicator, payloads: dict | None = None) -> str:
     else:
         prov_inner = " · ".join(p for p in (token, rest_str) if p)
     fid = ind.provenance.finding_ids[0] if ind.provenance.finding_ids else None
-    drawer = _prov_details((payloads or {}).get(str(fid)) if fid is not None else None,
-                           prov_inner, summary_class="kpi-prov")
-    prov = drawer or f'<div class="kpi-prov">{prov_inner}</div>'
+    if published and len(ind.provenance.finding_ids) > 1:
+        rest_html = (f'<span class="kpi-prov-rest"><span class="kpi-prov-sep"> · '
+                     f"</span>{rest_str}</span>") if rest_str else ""
+        prov = _prov_tokens(ind.provenance.finding_ids, scope or payloads,
+                            summary_class="kpi-prov", trailing=rest_html)
+    else:
+        drawer = _prov_details(
+            (payloads or {}).get(str(fid)) if fid is not None else None,
+            prov_inner, summary_class="kpi-prov")
+        prov = drawer or f'<div class="kpi-prov">{prov_inner}</div>'
 
     # Kicker (bold caps) + an optional 'how it's calculated' rollover (ⓘ).
     info = (f' <span class="kpi-info" title="{html.escape(ind.tooltip)}">ⓘ</span>'
@@ -755,13 +886,25 @@ def _indicator_card(ind: Indicator, payloads: dict | None = None) -> str:
     pct = ""
     if ind.delta:
         col = _DOWN if ind.delta.get("direction") in ("wider", "down") else _UP
-        pct = f'<div class="kpi-pct" style="color:{col}">{html.escape(ind.delta["formatted"])}</div>'
+        # The rate's own label (currency; printed or computed), when the card
+        # carries one: two rates on a card must each say what they are.
+        lab = ind.delta.get("label")
+        lab_html = (f'<span class="kpi-pct-label">{html.escape(lab)}</span>'
+                    if lab else "")
+        pct = (f'<div class="kpi-pct" style="color:{col}">'
+               f'{html.escape(ind.delta["formatted"])}{lab_html}</div>')
 
     # Description = label, optionally a "· note" comparator/detail (standard
     # 'findings' size). The note sits in its own span so the Biggest-mover card
     # (.kpi-mover) can drop it to a second line under the product name; on other
     # cards it stays inline after the separator.
-    if ind.note:
+    if ind.note and published:
+        # One line per part: the month and currency, the euro conversion, the
+        # year to date, the 12 months. Each names its own basis.
+        lines = "".join(f'<span class="kpi-line">{html.escape(bit)}</span>'
+                        for bit in ind.note.split(" · ") if bit)
+        desc_inner = f'{html.escape(ind.label)}<span class="kpi-lines">{lines}</span>'
+    elif ind.note:
         desc_inner = (f'{html.escape(ind.label)}<span class="kpi-desc-rest">'
                       f'<span class="kpi-desc-sep"> · </span>{html.escape(ind.note)}</span>')
     else:
@@ -1293,16 +1436,19 @@ def _glossary_html(section) -> str:
             'autocomplete="off">'
             '<span id="glossary-count" class="filter-count"></span></div>'
         )
+    ids = {_github_slug(t.get("term", "")): _gloss_anchor(t.get("term", ""))
+           for g in groups for t in g["terms"]}
     for g in groups:
         out.append(f'<section class="gloss-group"><h3 class="ref-h2">'
                    f'{html.escape(g["title"])}</h3>')
         for t in g["terms"]:
             term = t.get("term", "")
+            body = _gloss_relink(_md_blocks_to_html(t.get("body", "")), ids)
             out.append(
                 f'<div class="gloss-item" id="{_gloss_anchor(term)}" '
                 f'data-name="{html.escape(term.lower())}">'
                 f'<div class="gterm">{html.escape(term)}</div>'
-                f'<div class="gdef">{_md_blocks_to_html(t.get("body", ""))}</div>'
+                f'<div class="gdef">{body}</div>'
                 "</div>"
             )
         out.append("</section>")
@@ -1782,6 +1928,8 @@ def _gacc_currency_basis_html(gp) -> str:
     explicit that the convention covers everything on the page and in the
     download — the misreading is not card-specific."""
     cb = getattr(gp, "currency_basis", None) or {}
+    if cb.get("cards_basis") == "published":
+        return _gacc_conversion_note_html(cb)
     needed = ("month_label", "eur_display", "usd_display", "cny_display")
     if not all(cb.get(k) for k in needed):
         return ""
@@ -1797,6 +1945,51 @@ def _gacc_currency_basis_html(gp) -> str:
         'here and in the data download, not just the world figure, so check '
         'which basis you are on before setting our number against another '
         'source’s.</p>')
+
+
+def _gacc_conversion_note_html(cb: dict) -> str:
+    """The note under dollar-first cards: what the cards lead with, and the
+    same month's world export growth on each basis a reporter may meet, with
+    the conversion path stated (review of 15 December 2026: "State the
+    conversion path"). Visible, like the note it replaces, for the same
+    reason: it must reach a reporter who is about to set a card beside a
+    wire figure.
+
+    The three-way comparison appears only when dollars, yuan and euros are
+    all available; a partial comparison misleads more than none."""
+    ccy = _t(cb.get("card_currency_words") or "the published currency")
+    lead = (f"<strong>The cards lead with GACC’s published figures in {ccy}; "
+            "euro figures are our conversion.</strong>")
+    if cb.get("card_currency") == "CNY":
+        lead += (" GACC’s dollar tables for this month are not in yet, so the "
+                 "cards are in yuan for now.")
+    tail = (" Records and ranks on this page are computed in the published "
+            "currency, never in euros, because a record in euros can come "
+            "from the exchange rate alone.")
+    if not cb.get("complete"):
+        return ('<p class="note">' + lead + " Euro figures convert GACC’s "
+                "tables at ECB monthly average rates and are labelled wherever "
+                "they appear." + tail + "</p>")
+    usd_how = ("GACC’s printed rate" if cb.get("usd_printed")
+               else "computed from GACC’s dollar table")
+    if cb.get("usd_computed_display"):
+        usd_how += f"; {_t(cb['usd_computed_display'])} computed from its table"
+    cny_how = ("GACC’s printed rate" if cb.get("cny_printed")
+               else "computed from GACC’s yuan table")
+    eur_how = "our conversion of the yuan table at ECB monthly average rates"
+    if cb.get("eur_via_usd_display"):
+        eur_how += (f"; converting the dollar table instead gives "
+                    f"{_t(cb['eur_via_usd_display'])}")
+    return (
+        '<p class="note">' + lead
+        + " The basis changes the growth rate: China’s exports to the world "
+        f"in {_t(cb.get('month_label'))} changed on a year earlier by "
+        f"{_t(cb.get('usd_display'))} in dollars ({usd_how}), "
+        f"{_t(cb.get('cny_display'))} in yuan ({cny_how}) and "
+        f"{_t(cb.get('eur_display'))} in euros ({eur_how}). All are correct: "
+        "they differ by exchange-rate movement over the year, so a reporter "
+        "who converts a wire’s dollar figure will not reproduce a euro "
+        "figure here exactly." + tail + "</p>")
 
 
 def _gacc_about_page_html(gp) -> str:
@@ -1878,7 +2071,7 @@ def _gacc_since_last_dumbbell_svg(rows: list[dict]) -> str:
     for i, r in enumerate(plot):
         cy = top + i * row_h + row_h / 2
         px, cx = x(r["prev_yoy"] * 100), x(r["cur_yoy"] * 100)
-        col = _UP if r["delta"] >= 0 else _DOWN
+        col = _swing_colour(r["delta"])
         flow_lbl = ("exports to" if r["flow"] == "export" else "imports from")
         label = f"China’s {flow_lbl} {r['label']}"
         parts.append(f'<text x="205" y="{cy + 3.5:.1f}" font-size="11.5" '
@@ -1891,13 +2084,24 @@ def _gacc_since_last_dumbbell_svg(rows: list[dict]) -> str:
         parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="4.5" '
                      f'fill="{col}"/>')
         # The swing figure rides just past the current-month dot, on the
-        # side that has room.
-        at_right = cx >= px
-        tx = cx + (9 if at_right else -9)
-        anchor = "start" if at_right else "end"
+        # side the bar does not occupy. Where that would run into the
+        # reading labels on the left, or off the right edge, it goes past
+        # the previous-month dot at the other end of the bar instead.
+        swing = _swing_pp(r["delta"])
+        est = 6.4 * len(swing)
+        if cx >= px:
+            tx, anchor = cx + 9, "start"
+            if tx + est > 656:
+                tx, anchor = px - 9, "end"
+        else:
+            tx, anchor = cx - 9, "end"
+            if tx - est < x0 - 4:
+                tx, anchor = px + 9, "start"
+        # A white halo keeps the figure legible where it sits on the zero line.
         parts.append(f'<text x="{tx:.1f}" y="{cy + 3.5:.1f}" font-size="11" '
-                     f'fill="{col}" text-anchor="{anchor}" '
-                     f'font-weight="600">{r["delta"] * 100:+.1f}pp</text>')
+                     f'fill="{col}" text-anchor="{anchor}" font-weight="600" '
+                     'paint-order="stroke" stroke="#fff" stroke-width="3" '
+                     f'stroke-linejoin="round">{swing}</text>')
     parts.append("</svg>")
     caption = (f"○ previous month → ● this month, year-on-year change "
                f"({html.escape(basis)} basis)")
@@ -1908,11 +2112,15 @@ def _gacc_since_last_dumbbell_svg(rows: list[dict]) -> str:
             + f'<p class="gchart-caption">{caption}</p></div>')
 
 
-def _gacc_since_last_html(gp) -> str:
+def _gacc_since_last_html(gp, payloads: dict | None = None) -> str:
     """The within-track delta: which readings swung most vs the previous
-    GACC month. Small table; a one-liner when no comparable month exists."""
+    GACC month. Small table; a one-liner when no comparable month exists.
+    A table built from comparative facts (`ranked`) takes the published-basis
+    form, with fixed rows and a money column."""
     sl = gp.since_last or {}
     rows = sl.get("rows") or []
+    if sl.get("ranked") and sl.get("prev_period") and rows:
+        return _gacc_since_last_ranked_html(gp, payloads)
     if not sl.get("prev_period"):
         return ('<h2 class="lead">Since the last read</h2>'
                 '<p class="note">No directly comparable previous GACC month '
@@ -1938,15 +2146,399 @@ def _gacc_since_last_html(gp) -> str:
         f"<td>{html.escape(r['basis'])}</td>",
         f'<td class="num">{r["prev_yoy"] * 100:+.1f}%</td>',
         f'<td class="num">{r["cur_yoy"] * 100:+.1f}%</td>',
-        f'<td class="num" style="color:{_UP if r["delta"] >= 0 else _DOWN}">'
-        f'{r["delta"] * 100:+.1f}pp</td>',
+        f'<td class="num" style="color:{_swing_colour(r["delta"])}">'
+        f'{_swing_pp(r["delta"])}</td>',
         f'<td><span class="token">finding/{r["finding_id"]}</span></td>',
         "</tr>"]) for r in rows]
-    return (head + '<div class="gtable-wrap"><table class="gtable">'
-            '<thead><tr><th>Reading</th><th>Basis</th>'
-            '<th class="num">Was</th><th class="num">Now</th>'
-            '<th class="num">Swing</th><th>Finding</th></tr></thead>'
-            f'<tbody>{"".join(body)}</tbody></table></div>')
+    table = (head + '<div class="gtable-wrap"><table class="gtable">'
+             '<thead><tr><th>Reading</th><th>Basis</th>'
+             '<th class="num">Was</th><th class="num">Now</th>'
+             '<th class="num">Swing</th><th>Finding</th></tr></thead>'
+             f'<tbody>{"".join(body)}</tbody></table></div>')
+    if getattr(gp, "brief", None):
+        # Dollar-first cards above, but this month has no published-basis
+        # comparison with the previous one: say which basis the table is on.
+        table += ('<p class="note">These readings are on the euro basis (our '
+                  "conversion), unlike the cards above: this month has no "
+                  "like-for-like previous month on the published basis.</p>")
+    return table
+
+
+# ---------------------------------------------------------------------------
+# Computed blocks read from comparative_facts findings (review of 15 December
+# 2026, items 2 to 5): the release in five lines, what stands out, the release
+# preview. Shared by the GACC-only tab and the Full briefing. Every sentence
+# and display string is built in release_brief from stored findings; nothing
+# here computes or formats a figure.
+# ---------------------------------------------------------------------------
+
+
+def _t(text) -> str:
+    """Computed copy, escaped for the page, with typographic apostrophes so it
+    sits with the page's written copy."""
+    return html.escape(str(text or "")).replace("&#x27;", "’")
+
+
+def _swing_pp(delta: float) -> str:
+    """A change between two rates in percentage points; a swing that rounds
+    to nothing reads '0.0pp', never '-0.0pp'."""
+    pp = delta * 100
+    return "0.0pp" if abs(pp) < 0.05 else f"{pp:+.1f}pp"
+
+
+def _swing_colour(delta: float) -> str:
+    """Green for a rise in the rate, red for a fall, and neither for a swing
+    that prints as 0.0pp: colour must not say 'down' where the figure says
+    nothing moved."""
+    if abs(delta * 100) < 0.05:
+        return _MUTED
+    return _UP if delta > 0 else _DOWN
+
+
+def _brief_html(b: dict | None, payloads: dict | None) -> str:
+    """The release in five lines: a label, a computed sentence or two, the
+    basis of its figures and the findings it cites, per line; then any note
+    the lines need to be read with (comparisons held back, the month being a
+    first figure set against revised ones, or how far the cards below stand
+    from the source's revised figures), the paired say /
+    do-not-say wordings (folded) and the standing caution. '' when the page
+    has no brief (it then opens as it did before)."""
+    if not b or not b.get("lines"):
+        return ""
+    out = [f'<h2 class="lead">{_t(b.get("title"))}</h2>']
+    if b.get("kicker"):
+        out.append(f'<p class="kicker">{_t(b["kicker"])}</p>')
+    out.append('<div class="fivelines">')
+    for ln in b["lines"]:
+        basis = (f'<p class="fl-basis">{_t(ln["basis"])}</p>'
+                 if ln.get("basis") else "")
+        prov = _prov_tokens(ln.get("finding_ids"), payloads, summary_class="fl-prov")
+        out.append(
+            '<div class="fl">'
+            f'<div class="fl-label">{_t(ln.get("label"))}</div>'
+            f'<div class="fl-body"><p class="fl-text">{_t(ln.get("text"))}</p>'
+            f"{basis}{prov}</div></div>")
+    out.append("</div>")
+    # Notes are never folded: a reader who sees a figure with no rate beside
+    # it must see why without opening anything.
+    for n in b.get("notes") or []:
+        prov = _prov_tokens(n.get("finding_ids"), payloads, summary_class="fl-prov")
+        out.append(
+            '<div class="fl-note">'
+            f'<p><span class="fl-note-label">{_t(n.get("label"))}</span> '
+            f'{_t(n.get("text"))}</p>{prov}</div>')
+    pairs = b.get("wording") or []
+    if pairs:
+        items = "".join(
+            '<div class="saynot">'
+            f'<p><span class="say">Say</span> {_t(w.get("say"))}</p>'
+            f'<p><span class="say say-not">Do not say</span> {_t(w.get("not"))}</p>'
+            f'<p class="saynot-why">{_t(w.get("why"))}</p></div>'
+            for w in pairs)
+        out.append('<details class="more"><summary>How to word these figures'
+                   f'</summary><div class="more-body">{items}</div></details>')
+    if b.get("caution"):
+        out.append(f'<p class="note">{_t(b["caution"])}</p>')
+    return "".join(out)
+
+
+def _preview_block_html(block: dict, payloads: dict | None, *, heading: bool) -> str:
+    """One source's part of the release preview: when its next figures are
+    due, a row of thresholds per line, and what is already known to bend the
+    figures."""
+    out = []
+    if heading and block.get("source"):
+        out.append(f'<h3 class="pp-group">{_t(block["source"])}: '
+                   f'{_t(block.get("period_label"))}</h3>')
+    due = " and ".join(
+        f"from {_t(e.get('source'))} {'on' if e.get('official') else 'about'} "
+        f"{_t(e.get('date_label'))} ({_t(e.get('label'))})"
+        for e in block.get("expected") or [])
+    if due:
+        out.append(f'<p class="kicker">Figures for {_t(block.get("period_label"))} '
+                   f"are due {due}.</p>")
+    if block.get("note"):
+        # Why this source lists no thresholds (its comparisons are held back).
+        prov = _prov_tokens(block.get("finding_ids"), payloads, summary_class="fl-prov")
+        out.append(f'<div class="fl-note"><p>{_t(block["note"])}</p>{prov}</div>')
+    rows = []
+    for row in block.get("lines") or []:
+        ths = "".join(
+            f"<li>{_t(str(t.get('text') or '').rstrip('.') + '.')}</li>"
+            for t in row.get("thresholds") or [])
+        prov = _prov_tokens([row.get("finding_id")], payloads)
+        rows.append(
+            f"<tr><td>{_t(row.get('label'))}</td><td>{_t(row.get('latest'))}</td>"
+            f'<td><ul class="thresholds">{ths}</ul></td><td>{prov}</td></tr>')
+    if rows:
+        out.append(
+            '<div class="gtable-wrap"><table class="gtable"><thead><tr>'
+            "<th>Line</th><th>Latest figure</th>"
+            "<th>What the next figure would have to be</th><th>Finding</th>"
+            f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+    dist = block.get("distortions") or []
+    if dist:
+        out.append('<p class="preview-h">Known before the figures arrive</p>'
+                   '<ul class="preview-known">'
+                   + "".join(f"<li>{_t(d)}</li>" for d in dist) + "</ul>")
+    return "".join(out)
+
+
+def _preview_html(pv: dict | None, payloads: dict | None) -> str:
+    """Before the next release: thresholds (never forecasts) and known
+    distortions, for each source the tab covers. A source whose comparisons
+    are held back keeps its due date and says why it lists nothing. '' when
+    no source has either."""
+    if not pv:
+        return ""
+    blocks = [pv] + list(pv.get("more") or [])
+    if not any(b.get("lines") or b.get("note") for b in blocks):
+        return ""
+    multi = len(blocks) > 1
+    out = ['<h2 class="lead">Before the next release</h2>']
+    # The caution leads the section, not trails it: the risk named in the
+    # review is a threshold read as a forecast. It is about thresholds, so it
+    # appears only when some source lists one.
+    caution = next((b["caution"] for b in blocks
+                    if b.get("lines") and b.get("caution")), "")
+    if caution:
+        out.append(f'<p class="note preview-caution">{_t(caution)}</p>')
+    for block in blocks:
+        out.append(_preview_block_html(block, payloads, heading=multi))
+    return "".join(out)
+
+
+def _drivers_table_html(d: dict, payloads: dict | None) -> str:
+    """The split of a year-on-year change across partners that do not
+    overlap, with the unnamed remainder as its own row and the world total
+    last."""
+    def row(r: dict, name: str, cls: str = "") -> str:
+        tag = (' <span class="cell-tag">entrepôt</span>' if r.get("entrepot") else "")
+        prov = _prov_tokens([r.get("finding_id")], payloads) if r.get("finding_id") else ""
+        # A printed rate can differ in the last digit from the one the two
+        # columns beside it imply, so it is marked.
+        printed = ('<span class="cellsub"><span class="cell-tag">GACC’s rate'
+                   "</span></span>") if r.get("rate_basis") == "printed" else ""
+        return (
+            f'<tr{cls}><td>{_t(name)}{tag}</td>'
+            f'<td class="num">{_t(r.get("value_display"))}</td>'
+            f'<td class="num">{_t(r.get("prior_display"))}</td>'
+            f'<td class="num">{_t(r.get("abs_display"))}</td>'
+            f'<td class="num">{_t(r.get("share_display") or "—")}</td>'
+            f'<td class="num">{_t(r.get("pct_display") or "—")}{printed}</td>'
+            f"<td>{prov}</td></tr>")
+
+    body = [row(r, r["name"][:1].upper() + r["name"][1:]) for r in d.get("rows") or []]
+    rest = d.get("rest") or {}
+    if rest:
+        body.append(row(rest, "Rest of the world (not broken out by GACC)",
+                        ' class="row-rest"'))
+    body.append(row(d.get("total") or {}, "World total", ' class="row-total"'))
+    month = _t(d.get("period_label"))
+    return (
+        '<div class="gtable-wrap"><table class="gtable"><thead><tr>'
+        f'<th>Partner</th><th class="num">{month}</th>'
+        '<th class="num">A year earlier</th><th class="num">Change</th>'
+        '<th class="num">Share of the change</th><th class="num">Rate</th>'
+        f'<th>Finding</th></tr></thead><tbody>{"".join(body)}</tbody></table></div>')
+
+
+def _gacc_ranked_html(gp, payloads: dict | None) -> str:
+    """What stands out on the GACC page: the world, EU, UK and US lines in
+    fixed places; then the partner lines that did something rare, rarest
+    first, with the list's own null result; then who accounts for the change
+    in the world total. Replaces the single 'standout' (the largest
+    single-month percentage), which could be a small or a routing line."""
+    rk = gp.ranked or {}
+    out = ['<h2 class="lead">What stands out</h2>',
+           '<p class="kicker">The world, EU, UK and US lines always appear, '
+           'whatever they did. Other partner lines appear only when the month '
+           'did something rare. Percentage size alone promotes nothing. The '
+           'rules are on the <a href="#tab-methodology">Method tab</a>.</p>']
+
+    fixed = rk.get("fixed") or []
+    if fixed:
+        rows = []
+        for r in fixed:
+            cells, fids = [], []
+            for flow in ("export", "import", "balance"):
+                c = (r.get("cells") or {}).get(flow)
+                if not c:
+                    cells.append('<td class="num">—</td>')
+                    continue
+                fids.append(c.get("finding_id"))
+                rate = ""
+                if c.get("rate"):
+                    how = "GACC’s rate" if c.get("rate_basis") == "printed" else "computed"
+                    rate = (f'<span class="cellsub">{_t(c["rate"])} '
+                            f'<span class="cell-tag">{how}</span></span>')
+                cells.append(f'<td class="num">{_t(c.get("value"))}{rate}</td>')
+            notes = "".join(
+                f'<li><span class="cell-tag">{_t(n.get("flow"))}</span> '
+                f'{_t(str(n.get("text") or "").rstrip(".") + ".")}</li>'
+                for n in r.get("notes") or [])
+            extra = (r.get("notes_total") or 0) - len(r.get("notes") or [])
+            if extra > 0:
+                notes += (f'<li class="fixed-more">and {extra} more in the '
+                          "drawers</li>")
+            if not notes:
+                notes = '<li class="fixed-more">Nothing rare this month.</li>'
+            rows.append(
+                f"<tr><td><strong>{_t(r.get('label'))}</strong></td>"
+                + "".join(cells)
+                + f'<td><ul class="fixed-notes">{notes}</ul>'
+                + _prov_tokens(fids, payloads) + "</td></tr>")
+        # GACC prints a monthly rate for its world totals. Where that rate
+        # is not held, "computed" on the World row has a different reason
+        # from every other row's, and the note says so.
+        not_held = " and ".join(
+            words for flow, words in (("export", "exports"), ("import", "imports"))
+            if any(((r.get("cells") or {}).get(flow) or {}).get("rate_not_held")
+                   for r in fixed))
+        exception = (
+            f' The reason is different for the World row’s {not_held} this '
+            'month: GACC prints growth rates for its world totals, in its '
+            'headline totals table, and Meridian does not hold the printed '
+            f'rate for {not_held} for this month. What is shown there is '
+            'computed, and GACC’s printed rate may differ.'
+        ) if not_held else ""
+        out.append(
+            '<h3 class="pp-group">Fixed places</h3>'
+            '<div class="gtable-wrap"><table class="gtable"><thead><tr>'
+            '<th>Line</th><th class="num">Exports</th><th class="num">Imports</th>'
+            '<th class="num">Balance</th><th>What is notable</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table></div>'
+            '<p class="note">China’s customs figures, in the currency GACC '
+            'published, with the change on a year earlier. “GACC’s rate” is a '
+            'growth rate GACC printed; “computed” is worked out from its table '
+            'as first published, because GACC prints no monthly rate for that '
+            f'line.{exception}</p>')
+
+    un = rk.get("unusual") or {}
+    if un:
+        qualified, shown = un.get("qualified") or 0, un.get("shown") or 0
+        count = ""
+        if qualified > shown:
+            count = f" {shown} of the {qualified} lines that qualified are shown in full."
+        elif qualified:
+            count = (" The one line that qualified is shown." if qualified == 1
+                     else f" All {qualified} lines that qualified are shown.")
+        out.append('<h3 class="pp-group">Unusual this month</h3>')
+        if un.get("null"):
+            # The null result is a finding in its own right: say it plainly.
+            out.append(f'<p class="null-result">{_t(un["null"])}</p>')
+        items = []
+        for r in un.get("rows") or []:
+            rate = ""
+            if r.get("rate"):
+                how = "GACC’s rate" if r.get("rate_basis") == "printed" else "computed"
+                rate = f", {_t(r['rate'])} on a year earlier ({how})"
+            more = "".join(f"<li>{_t(str(m).rstrip('.') + '.')}</li>"
+                           for m in r.get("more") or [])
+            more = f'<ul class="unusual-more">{more}</ul>' if more else ""
+            subj = str(r.get("subject") or "")
+            tag = (' <span class="cell-tag">against the others</span>'
+                   if r.get("against_the_others") else "")
+            items.append(
+                f"<li><strong>{_t(subj[:1].upper() + subj[1:])}</strong>{tag}: "
+                f"{_t(r.get('value'))}{rate}. "
+                f"{_t(str(r.get('text') or '')[:1].upper() + str(r.get('text') or '')[1:].rstrip('.') + '.')}"
+                f"{more}{_prov_tokens([r.get('finding_id')], payloads)}</li>")
+        if items:
+            out.append(f'<ol class="movers unusual">{"".join(items)}</ol>')
+        if un.get("split"):
+            # Counter-evidence in one sentence: how the qualifying lines
+            # divide by direction, including when none moved the other way.
+            out.append(f'<p class="unusual-split">{_t(un["split"])}</p>')
+        rest = un.get("rest") or []
+        if rest:
+            lis = []
+            for r in rest:
+                rate = f" ({_t(r['rate'])})" if r.get("rate") else ""
+                subj = str(r.get("subject") or "")
+                lis.append(
+                    f"<li><strong>{_t(subj[:1].upper() + subj[1:])}</strong>: "
+                    f"{_t(r.get('value'))}{rate}, "
+                    f"{_t(str(r.get('text') or '').rstrip('.') + '.')}"
+                    f"{_prov_tokens([r.get('finding_id')], payloads)}</li>")
+            unlisted = un.get("rest_unlisted") or 0
+            tail = (f'<p class="note">A further {unlisted} qualified and are '
+                    "not listed.</p>" if unlisted else "")
+            n = len(rest) + unlisted
+            out.append(
+                '<details class="gdetail"><summary>The other '
+                f'{n} line{"s" if n != 1 else ""} that qualified</summary>'
+                f'<ul class="unusual-rest">{"".join(lis)}</ul>{tail}</details>')
+        if un.get("rule"):
+            out.append(f'<p class="note">{_t(un["rule"])}{_t(count)}</p>')
+
+    if rk.get("combined_note"):
+        out.append(f'<p class="note">{_t(rk["combined_note"])}</p>')
+
+    d = rk.get("drivers")
+    if d:
+        out.append('<h3 class="pp-group">Who accounts for the change in exports</h3>')
+        if d.get("ok"):
+            out.append(_drivers_table_html(d, payloads))
+            if d.get("note"):
+                out.append(f'<p class="note">{_t(d["note"])} In '
+                           f'{_t(d.get("currency_words"))}, as GACC published.</p>')
+            left = (d.get("rest") or {}).get("left_out") or []
+            if left:
+                out.append('<p class="note">Not in the split, for want of a '
+                           'comparable figure a year earlier: '
+                           + _t(", ".join(left)) + ". They are counted in the "
+                           "rest of the world.</p>")
+        else:
+            out.append(f'<p class="null-result">{_t(d.get("reason"))}</p>')
+    di = rk.get("drivers_import")
+    if di and di.get("ok"):
+        out.append('<details class="gdetail"><summary>Who accounts for the '
+                   "change in imports</summary>"
+                   + _drivers_table_html(di, payloads) + "</details>")
+    return "".join(out)
+
+
+def _gacc_since_last_ranked_html(gp, payloads: dict | None) -> str:
+    """Since the last read, on the published basis: the world, EU, UK and US
+    rows always (the previous form had none of them), then the swings worth
+    the most money rather than the most percentage points."""
+    sl = gp.since_last or {}
+    rows = sl.get("rows") or []
+    # The previous release is named by the builder, in full, as the rest of
+    # the computed copy names months.
+    prev_lbl = str(sl.get("prev_label") or sl.get("prev_period") or "previous")
+    head = ('<h2 class="lead">Since the last read</h2>'
+            f'<p class="kicker">How year-on-year readings moved against the '
+            f"{html.escape(prev_lbl)} release. The world, EU, UK and US rows "
+            "always appear. Below them are the swings worth the most money, "
+            "which is not the same as the most percentage points.</p>")
+    head += _gacc_since_last_dumbbell_svg(rows)
+    body = []
+    for r in rows:
+        tok = _prov_tokens([r.get("finding_id")], payloads)
+        fixed = (' <span class="cell-tag">fixed place</span>' if r.get("fixed") else "")
+        body.append("".join([
+            "<tr>",
+            f"<td>China’s {'exports to' if r['flow'] == 'export' else 'imports from'} "
+            f"{_t(r['label'])}{fixed}</td>",
+            f'<td class="num">{r["prev_yoy"] * 100:+.1f}%</td>',
+            f'<td class="num">{r["cur_yoy"] * 100:+.1f}%</td>',
+            f'<td class="num" style="color:{_swing_colour(r["delta"])}">'
+            f"{_swing_pp(r['delta'])}</td>",
+            f'<td class="num">{_t(r.get("money_display") or "—")}</td>',
+            f"<td>{tok}</td>",
+            "</tr>"]))
+    out = (head + '<div class="gtable-wrap"><table class="gtable">'
+           '<thead><tr><th>Reading</th>'
+           '<th class="num">Was</th><th class="num">Now</th>'
+           '<th class="num">Swing</th>'
+           '<th class="num" title="The change in the rate times the month’s '
+           'value a year earlier">Worth</th><th>Finding</th></tr></thead>'
+           f'<tbody>{"".join(body)}</tbody></table></div>')
+    if sl.get("basis_note"):
+        out += f'<p class="note">{_t(sl["basis_note"])}</p>'
+    return out
 
 
 def _fmt_cny_unit_value(v: float) -> str:
@@ -2356,7 +2948,7 @@ def _gacc_answerable_suffix(tag: str, gp) -> str:
     return f' <span class="take-ans">→ {inner}</span>'
 
 
-def _gacc_synthesis_html(gp) -> str:
+def _gacc_synthesis_html(gp, *, folded: bool = False) -> str:
     """The release-synthesis lead-scaffold + the page-level questions-take —
     the page's machine corner, visually segregated in the house LLM style.
     Every number in either box round-tripped to the page's own facts at
@@ -2368,10 +2960,22 @@ def _gacc_synthesis_html(gp) -> str:
     has_q = q is not None and q.status == "generated" and q.questions
     if not s and not has_q:
         return ""
-    out = ['<h2 class="lead">The story of this release</h2>',
-           '<p class="kicker">Machine-drafted from the figures above — '
-           'every number verified against them, hypotheses from the '
-           'curated catalog. Leads to investigate, not conclusions.</p>']
+    if folded:
+        # Facts before machine leads: on a page that opens with computed
+        # lines the leads are kept, folded, and labelled with their basis.
+        # They are drafted from the euro-basis figures, so their percentages
+        # do not match the dollar figures above them.
+        out = ['<p class="note">Drafted by a model from this page’s '
+               "euro-basis figures, so its percentages are in euros and will "
+               "not match the dollar figures on the cards and in the lines "
+               "above. Every number in it was checked against those euro "
+               "figures, and the hypotheses come from the curated catalog. "
+               "Leads to investigate, not conclusions.</p>"]
+    else:
+        out = ['<h2 class="lead">The story of this release</h2>',
+               '<p class="kicker">Machine-drafted from the figures above — '
+               'every number verified against them, hypotheses from the '
+               'curated catalog. Leads to investigate, not conclusions.</p>']
     if s:
         out.append(_scaffold_take_html(
             s, "◆ Machine synthesis — connects only the cited figures; "
@@ -2387,6 +2991,10 @@ def _gacc_synthesis_html(gp) -> str:
             'unverified leads, each tagged with where its answer lives</div>'
             f'<ul class="take-qs">{qs}</ul>'
             "</div>")
+    if folded:
+        return ('<details class="more machine-fold"><summary>Machine-drafted '
+                "leads for this release (euro basis)</summary>"
+                f'<div class="more-body">{"".join(out)}</div></details>')
     return "".join(out)
 
 
@@ -2418,25 +3026,72 @@ def _scaffold_take_html(s: dict, tag_text: str) -> str:
         + "</div>")
 
 
+def _after_heading(section_html: str, insert: str) -> str:
+    """`section_html` with `insert` placed after its heading and, where one
+    follows directly, its kicker paragraph: a note about the whole section
+    belongs under the title, not above it. Prepended when the section has no
+    h2; unchanged when `insert` is empty."""
+    if not insert:
+        return section_html
+    end = section_html.find("</h2>")
+    if end < 0:
+        return insert + section_html
+    at = end + len("</h2>")
+    rest = section_html[at:]
+    lead = len(rest) - len(rest.lstrip())
+    if rest[lead:].startswith('<p class="kicker">'):
+        close = rest.find("</p>", lead)
+        if close >= 0:
+            at += close + len("</p>")
+    return section_html[:at] + insert + section_html[at:]
+
+
 def _gacc_page_html(gp, payloads) -> str:
-    """The whole GACC-only tab panel, in the design's reading order:
-    identity → context strip → commodity KPI row → synthesis (the machine
-    corner) → standout → since-last → commodities (the full catalogue,
-    world scope) → China and the world (region tier: table, scale glyphs,
-    annual trend charts) → By country (the full partner roster, Europe
-    group first — 2026-07-15 consolidation). Carries its own sticky
-    sub-nav, same pattern as the Briefing tab (the global scroll-spy scopes
-    itself to the visible panel — hidden sections never intersect)."""
+    """The whole GACC-only tab panel. Carries its own sticky sub-nav, same
+    pattern as the Briefing tab (the global scroll-spy scopes itself to the
+    visible panel — hidden sections never intersect).
+
+    Two reading orders. Once the month's lines have comparative facts
+    (`gp.brief`), the page opens on the published figures and puts computed
+    facts before machine leads (review of 15 December 2026, items 2 to 5):
+    identity → the release in five lines → KPI cards (dollars first) →
+    commodity KPI row → conversion note → About → what stands out (fixed
+    places, rarity list, drivers) → before the next release → since-last →
+    machine leads (folded) → commodities → world → by country.
+
+    Until then it keeps the design's earlier order: identity → context strip
+    → commodity KPI row → synthesis (the machine corner) → standout →
+    since-last → commodities (the full catalogue, world scope) → China and
+    the world (region tier: table, scale glyphs, annual trend charts) → By
+    country (the full partner roster, Europe group first — 2026-07-15
+    consolidation)."""
+    published = bool(getattr(gp, "brief", None))
+    # One drawer per finding per panel (see _ProvScope), for the computed
+    # blocks only: the blocks that predate them bake their drawers as before.
+    scope = _ProvScope(payloads, "g")
     parts = [f"<section>{_gacc_identity_html(gp)}</section>"]
     subnav: list[tuple[str, str]] = []
+    if published:
+        subnav.append(("gacc-brief", "In five lines"))
+        parts.append('<section class="brief-sec" id="gacc-brief">'
+                      + _brief_html(gp.brief, scope) + "</section>")
     if gp.strip:
         parts.append('<section class="kpis kpis-4">'
-                      + "".join(_indicator_card(i, payloads) for i in gp.strip)
+                      + "".join(_indicator_card(i, payloads, published=published,
+                                                scope=scope if published else None)
+                                for i in gp.strip)
                       + "</section>")
     if gp.commodity_strip:
         # Second KPI row (Luke, 2026-07-14): the sharpest big-line commodity
         # movers, two per flow — the only place commodity selection still
         # exists (the tables below carry the complete catalogue).
+        if published:
+            # These cards are still on the euro basis; under dollar-first
+            # cards they have to say so.
+            parts.append('<section class="kpis-label"><p class="note">Commodity '
+                          "lines, on the euro basis (our conversion of GACC’s "
+                          "yuan table). Published-currency facts for "
+                          "commodities are not computed yet.</p></section>")
         parts.append('<section class="kpis kpis-4">'
                       + "".join(_indicator_card(i, payloads)
                                 for i in gp.commodity_strip)
@@ -2447,19 +3102,47 @@ def _gacc_page_html(gp, payloads) -> str:
     about = _gacc_about_page_html(gp)
     if about:
         parts.append(f"<section>{about}</section>")
-    synth = _gacc_synthesis_html(gp)
-    if synth:
+    synth = _gacc_synthesis_html(gp, folded=published)
+    if synth and not published:
         subnav.append(("gacc-synthesis", "Story"))
         parts.append('<section class="brief-sec" id="gacc-synthesis">'
                       + synth + "</section>")
-    if gp.standout is not None:
+    if published:
+        ranked = _gacc_ranked_html(gp, scope)
+        if ranked:
+            subnav.append(("gacc-standout", "What stands out"))
+            parts.append('<section class="brief-sec" id="gacc-standout">'
+                          + ranked + "</section>")
+        preview = _preview_html(getattr(gp, "preview", None), scope)
+        if preview:
+            subnav.append(("gacc-preview", "Next release"))
+            parts.append('<section class="brief-sec" id="gacc-preview">'
+                          + preview + "</section>")
+    elif gp.standout is not None:
         subnav.append(("gacc-standout", "Standout"))
         parts.append('<section class="brief-sec" id="gacc-standout">'
                       + _gacc_standout_html(gp.standout, payloads)
                       + "</section>")
     subnav.append(("gacc-sincelast", "Since last read"))
     parts.append('<section class="brief-sec" id="gacc-sincelast">'
-                  + _gacc_since_last_html(gp) + "</section>")
+                  + _gacc_since_last_html(gp, scope if published else payloads)
+                  + "</section>")
+    if synth and published:
+        # Facts before machine leads: kept, folded, after the computed blocks.
+        subnav.append(("gacc-synthesis", "Machine leads"))
+        parts.append('<section class="brief-sec" id="gacc-synthesis">'
+                      + synth + "</section>")
+    # The sections below predate the published-figure blocks and are still
+    # on the euro basis. Under dollar-first lines each has to say so: their
+    # growth rates are not the rates at the top of the page.
+    euro_basis = ('<p class="note basis-flag"><strong>Euro basis.</strong> The '
+                  "figures and growth rates in this section are our conversion "
+                  "of GACC’s yuan table at ECB monthly average rates, so they "
+                  "differ from the dollar rates in the lines above.</p>"
+                  if published else "")
+
+    def flagged(section_html: str) -> str:
+        return _after_heading(section_html, euro_basis)
     if gp.commodities is not None:
         # Between since-last and Europe (Luke, 2026-07-14): the commodity
         # movers are part of the month's momentum and set up the
@@ -2470,19 +3153,19 @@ def _gacc_page_html(gp, payloads) -> str:
             subnav.append((gp.commodities.id, "Commodities"))
             parts.append(
                 f'<section class="brief-sec" id="{html.escape(gp.commodities.id)}">'
-                + commod + "</section>")
+                + flagged(commod) + "</section>")
     # Region tier before country tier (Luke, 2026-07-15): the compact
     # world/regions read sets the frame, then the full roster — and the
     # 24-row table can't bury the context section beneath it.
     if gp.world is not None:
         subnav.append((gp.world.id, "World"))
         parts.append(f'<section class="brief-sec" id="{html.escape(gp.world.id)}">'
-                      + _gacc_world_html(gp.world) + "</section>")
+                      + flagged(_gacc_world_html(gp.world)) + "</section>")
     if gp.by_country is not None:
         subnav.append((gp.by_country.id, "By country"))
         parts.append(
             f'<section class="brief-sec" id="{html.escape(gp.by_country.id)}">'
-            + _gacc_bilateral_html(gp.by_country) + "</section>")
+            + flagged(_gacc_bilateral_html(gp.by_country)) + "</section>")
     # No bottom "Understanding these figures" section: the page's whole
     # epistemic framing lives in the single About-this-page disclosure
     # above (consolidated 2026-07-05 — two about-boxes with overlapping
@@ -3153,6 +3836,56 @@ footer{padding:18px 28px 28px;border-top:1px solid var(--line);font-size:12px;co
 .gtable td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .gtable .grp{border-left:1px solid var(--line);padding-left:12px}
 .gtable-toks{margin-top:3px}
+/* Computed blocks from comparative facts (0.5.0): the release in five lines,
+   what stands out, before the next release. */
+.fivelines{margin:10px 0 14px;border-top:1px solid var(--line)}
+.fl{display:grid;grid-template-columns:96px minmax(0,1fr);gap:4px 18px;padding:12px 0;border-bottom:1px solid var(--line)}
+.fl-label{font-family:var(--font-sans);font-weight:700;font-size:12.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--masthead);padding-top:4px}
+.fl-text{font-family:var(--font-body);font-size:16px;line-height:1.5;color:var(--ink);margin:0}
+.fl-basis{font-family:var(--font-sans);font-size:12.5px;line-height:1.4;color:var(--muted);margin:5px 0 0}
+.fl-body details.prov{margin-top:5px}
+.fl-note{font-family:var(--font-sans);font-size:14px;line-height:1.45;color:var(--ink);background:var(--surface-alt);border-left:4px solid var(--masthead);padding:9px 14px;margin:0 0 12px}
+.fl-note p{margin:0}
+.fl-note-label{font-weight:700;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--masthead);margin-right:6px}
+.fl-note details.prov{margin-top:5px}
+.fl-prov,details.prov>summary.fl-prov{font-size:12px;color:var(--muted);margin-top:5px}
+@media(max-width:640px){.fl{grid-template-columns:1fr;gap:2px}.fl-label{padding-top:0}}
+.prov-one+.prov-one{margin-top:10px;padding-top:10px;border-top:1px dotted var(--line)}
+a.prov-ref,a.prov-ref:hover{text-decoration:none;border-bottom:none;white-space:nowrap}
+a.prov-ref:hover .token{color:var(--link)}
+.prov-up{font-size:11px;color:var(--muted);margin-left:2px}
+details.prov{scroll-margin-top:60px}
+details.prov.jumped>summary,details.prov:target>summary{background:#dcebfa}
+.prov-fid{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:var(--muted);margin-bottom:5px}
+.saynot{margin:10px 0 14px;padding-left:12px;border-left:3px solid var(--line)}
+.saynot p{margin:4px 0}
+.say{display:inline-block;min-width:86px;font-family:var(--font-sans);font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:#22874d}
+.say-not{color:var(--news)}
+.saynot-why{font-family:var(--font-sans);font-size:13px;color:var(--muted)}
+.kpi-pct-label{display:block;font-size:12.5px;font-weight:400;line-height:1.35;color:var(--muted);margin-top:3px}
+.kpi-lines{display:block;margin-top:4px}
+.kpi-line{display:block;margin-top:3px;font-size:13px;line-height:1.35}
+.kpis-label{padding-bottom:0}.kpis-label .note{margin:0}
+.kpis-label+.kpis{padding-top:10px}
+.cellsub{display:block;font-size:12px;color:var(--muted);white-space:nowrap}
+.cell-tag{display:inline-block;font-family:var(--font-sans);font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);border:1px solid var(--line);border-radius:3px;padding:0 4px;white-space:nowrap}
+.fixed-notes,.thresholds,.unusual-more,.preview-known{margin:0;padding-left:16px}
+.fixed-notes li,.thresholds li{margin:0 0 5px;font-size:13px;line-height:1.4}
+.fixed-more{list-style:none;margin-left:-16px;color:var(--muted)}
+.unusual-more{margin-top:5px}
+ol.movers .unusual-more li{font-family:var(--font-sans);font-size:13.5px;line-height:1.4;color:var(--muted);margin:0 0 3px}
+ol.movers.unusual li{font-size:16px}
+.unusual-split{font-family:var(--font-sans);font-size:14.5px;margin:6px 0 10px}
+.note.basis-flag{font-style:normal;border-left:3px solid var(--line);padding-left:10px;margin:0 0 12px}
+.unusual-rest{margin:8px 0 4px;padding-left:18px}
+.unusual-rest li{font-family:var(--font-sans);font-size:14px;line-height:1.45;margin:0 0 8px}
+.null-result{font-family:var(--font-body);font-size:15.5px;line-height:1.45;color:var(--ink);background:var(--surface-alt);border-left:4px solid var(--masthead);padding:9px 14px;margin:6px 0 10px}
+.preview-caution{font-style:normal;font-weight:600;color:var(--ink)}
+.preview-h{font-family:var(--font-sans);font-size:12.5px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:14px 0 4px}
+.preview-known li{font-size:13.5px;line-height:1.45;margin:0 0 5px}
+.row-rest td{color:var(--muted)}
+.row-total td{font-weight:700;border-top:2px solid var(--line)}
+details.machine-fold{margin-top:4px}
 .take-hyp{font-family:var(--font-sans);font-size:14px;line-height:1.45;color:#7a5c00;margin:8px 0 0}
 .take-hyp details.gdetail>summary{color:#7a5c00}
 .take-ans{font-size:12px;color:var(--muted);white-space:normal}
@@ -3402,6 +4135,13 @@ def _source_received_date(sources_sec, variant) -> str | None:
     return None
 
 
+# Whether the Full briefing opens with the single month (the five lines)
+# above its 12-month cards. The review of 15 December 2026 recommended it and
+# left the choice to the desk; False keeps the cards first and puts the lines
+# directly below them.
+_BRIEFING_LEAD_WITH_MONTH = True
+
+
 def render_html(report: Report) -> str:
     """Render the whole report as a single self-contained, tabbed HTML page.
     Sections are routed to tabs by kind: data → Tables, reference →
@@ -3471,11 +4211,26 @@ def render_html(report: Report) -> str:
     if strip_chips:
         brief.append(f'<section><div class="id-strip">{"".join(strip_chips)}'
                      "</div></section>")
+    # The month in five lines (review of 15 December 2026, item 3). The
+    # cards below are 12-month figures, stable and slow; these lines give
+    # the single month and place it. Whether the tab LEADS with the month is
+    # the desk's choice: _BRIEFING_LEAD_WITH_MONTH puts the lines above the
+    # cards (True) or below them (False).
+    bscope = _ProvScope(report.provenance_payloads, "b")
+    five = _brief_html(getattr(report, "brief", None), bscope)
+    five_sec = ('<section class="brief-sec" id="brief-fivelines">' + five
+                + "</section>") if five else ""
+    if five_sec and _BRIEFING_LEAD_WITH_MONTH:
+        subnav.append(("brief-fivelines", "In five lines"))
+        brief.append(five_sec)
     if report.key_indicators:
         brief.append('<section class="kpis">'
                      + "".join(_indicator_card(i, report.provenance_payloads)
                                for i in report.key_indicators)
                      + "</section>")
+    if five_sec and not _BRIEFING_LEAD_WITH_MONTH:
+        subnav.append(("brief-fivelines", "In five lines"))
+        brief.append(five_sec)
     # Page-level "About this site" box, just above the Standout-moves lead.
     brief.append("<section>" + _about_site_html() + "</section>")
     if report.headline:
@@ -3485,6 +4240,13 @@ def render_html(report: Report) -> str:
                 block = _general_take_html(slot)
                 if block:
                     brief.append("<section>" + block + "</section>")
+    # Before the next release: thresholds and known distortions for the
+    # Eurostat and HMRC lines (item 5), after the month's own movers.
+    preview = _preview_html(getattr(report, "preview", None), bscope)
+    if preview:
+        subnav.append(("brief-preview", "Next release"))
+        brief.append('<section class="brief-sec" id="brief-preview">'
+                     + preview + "</section>")
     if report.what_changed:
         wc = report.what_changed
         if wc.significant:                   # something actually moved → full section

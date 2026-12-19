@@ -226,6 +226,91 @@ def test_new_data_runs_the_gacc_update_then_notifies(poll_env, monkeypatch):
     assert scrape.gacc_poll(now=_bj(2026, 12, 8, 10, 45)).startswith("gacc-poll: quiet")
 
 
+def _seed_table(url, period, section, currency):
+    with psycopg2.connect(url) as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO releases (source, source_url, period, section_number, "
+            "currency, release_kind) VALUES ('gacc', %s, %s, %s, %s, 'preliminary')",
+            (f"http://example/gacc/{period:%Y%m}/s{section}/{currency}",
+             period, section, currency))
+        conn.commit()
+
+
+def _checks_happened_at(url, when):
+    """log_check stamps rows with the real clock; the tick under test runs at
+    a simulated time. Move the rows there so the next tick's interval test
+    reads them as the previous tick's."""
+    with psycopg2.connect(url) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE routine_check_log SET checked_at = %s "
+                    "WHERE source = 'gacc'", (when,))
+        conn.commit()
+
+
+def test_a_headline_page_alone_does_not_end_the_drop_window(poll_env, monkeypatch):
+    """GACC's headline totals table (section 1, parsed since 2026-12-16)
+    stored before the by-country table. It is new data, and the log line
+    says what is and is not held. The month has not arrived, so the poller
+    keeps polling for it; it goes quiet only once the by-country table is
+    in. (Before the rule, the headline page moved the newest month on, the
+    poller went quiet, and the by-country table waited for the next Routine
+    fire.)"""
+    url, november = poll_env["url"], date(2026, 11, 1)
+    walks = []
+
+    def _headline_lands(index_url, **k):
+        walks.append("headline")
+        _seed_table(url, november, 1, "USD")
+    monkeypatch.setattr(scrape, "scrape_index", _headline_lands)
+    t1 = _bj(2026, 12, 8, 10, 30)
+    scrape.gacc_poll(now=t1)
+    result, notes = _gacc_rows(url)[-1]
+    assert result == "new_data"
+    assert ("for 2026-11 only the headline totals table is held so far: "
+            "the by-country table is still to come") in notes
+    assert poll_env["update"] == 1      # the track gets its quiet refresh
+    assert scrape._latest_release_period("gacc") == date(2026, 10, 1)
+    _checks_happened_at(url, t1)
+
+    # Fifteen minutes on: still the drop window for November, and it walks.
+    def _nothing_new(index_url, **k):
+        walks.append("nothing")
+    monkeypatch.setattr(scrape, "scrape_index", _nothing_new)
+    t2 = _bj(2026, 12, 8, 10, 45)
+    out = scrape.gacc_poll(now=t2)
+    assert "drop_window" in out and "quiet" not in out
+    assert walks == ["headline", "nothing"]
+    assert _gacc_rows(url)[-1][0] == "no_change"
+    _checks_happened_at(url, t2)
+
+    # The by-country table lands: November has arrived.
+    def _by_country_lands(index_url, **k):
+        walks.append("by_country")
+        _seed_table(url, november, 4, "CNY")
+    monkeypatch.setattr(scrape, "scrape_index", _by_country_lands)
+    t3 = _bj(2026, 12, 8, 11, 0)
+    scrape.gacc_poll(now=t3)
+    result, notes = _gacc_rows(url)[-1]
+    assert result == "new_data" and "headline totals" not in notes
+    assert poll_env["update"] == 2
+    assert scrape._latest_release_period("gacc") == november
+    assert scrape.gacc_poll(now=_bj(2026, 12, 8, 11, 15)).startswith("gacc-poll: quiet")
+
+
+def test_a_headline_page_after_the_by_country_table_is_plain_new_data(poll_env, monkeypatch):
+    """The usual order when the two are not stored in one walk (the Chinese
+    site's by-country table first, the English headline page later): new
+    data, no note, and the month stays arrived."""
+    url, november = poll_env["url"], date(2026, 11, 1)
+    _seed_table(url, november, 4, "CNY")
+    monkeypatch.setattr(scrape, "scrape_index",
+                        lambda index_url, **k: _seed_table(url, november, 1, "USD"))
+    scrape.gacc_poll(now=_bj(2026, 12, 8, 10, 30), force=True)
+    result, notes = _gacc_rows(url)[-1]
+    assert result == "new_data" and "headline totals" not in notes
+    assert poll_env["update"] == 1
+    assert scrape._latest_release_period("gacc") == november
+
+
 def test_force_ignores_cadence(poll_env):
     scrape.gacc_poll(now=_bj(2026, 11, 25), force=True)
     assert poll_env["index"] == [scrape.SEED_INDEXES[0][0]]

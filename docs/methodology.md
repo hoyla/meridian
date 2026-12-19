@@ -58,6 +58,24 @@ know what each source IS and what it's NOT.
 - **Format:** HTML release pages (parsed) + per-format URL
   conventions; some 2018 pages embed PNG screenshots instead of
   tables and aren't ingestable.
+- **Headline table:** GACC's table 1, "China's Total Export & Import
+  Values", is parsed (parser added 2026-12-16; earlier months are
+  read back from the stored pages by a one-off replay). It is the
+  only place GACC prints its own month-on-month and year-on-year
+  rates for the world totals, and its dollar edition is the figure
+  wire services lead with. Its dollars are in units of 100 million;
+  the by-country and commodity tables use units of 1 million.
+- **Revisions:** each month is read from that month's own release
+  page and kept as first released. GACC revises earlier months
+  afterwards, and the rates it prints compare with its revised
+  year-earlier figure, so a rate computed from two first releases can
+  differ from the printed one. Where GACC prints a rate and it is
+  held, the pages show the printed rate and label it. GACC prints a
+  monthly rate for the world totals only; where that rate is not held
+  for the month (before the stored headline pages are replayed, or on
+  a morning when the by-country table is read first), the line shows a
+  computed rate and says that GACC's printed rate is missing and may
+  differ. It does not say that GACC prints none.
 
 ### Eurostat — Statistical Office of the European Union
 
@@ -79,6 +97,17 @@ know what each source IS and what it's NOT.
   sums all CN8 detail rows — naïve `SUM(value_eur)` would
   double-count by ~2x. The `'85XXXXXX'` and `'850610XX'` style
   codes are confidentiality residuals, NOT chapter aggregates.
+- **Revisions:** each month's bulk file is read once and not read
+  again, and Eurostat goes on revising. Measured on 16 December
+  2026, Eurostat's current figures for EU-27 imports from China
+  stood 3% to 6% above the stored ones for 2025 and for January to
+  July 2026 (about 1% above for 2024, under 1% for 2023, equal for
+  2019 to 2022). The cause is not established. The EU-27
+  headline lines for China are computed on Eurostat's current
+  series, read from its Comext data service and kept as a dated
+  version each time it changes (added 2026-12-17). Everything else on the Full
+  briefing (12-month cards, product groups, tables, the workbook)
+  still uses each month as first stored. See §7.
 
 ### HMRC OTS — UK HM Revenue & Customs, Overseas Trade Statistics
 
@@ -93,6 +122,9 @@ know what each source IS and what it's NOT.
 - **Coverage:** UK only — sole post-Brexit source for UK trade
   with China. Carries its own `SuppressionIndex` flag where small
   flows from few traders would breach confidentiality.
+- **Revisions:** each month is stored once and not read again. How
+  far the stored months have drifted from HMRC's current figures has
+  not been measured. UK lines say so.
 
 ### Why the same trade flow has different numbers
 
@@ -576,6 +608,65 @@ state-of-play block, between the per-HS-group view (narrower) and
 the non-EU aggregate view (wider). Reader narrows scope rather than
 widens.
 
+### `comparative_facts`
+
+The comparisons that turn a figure into a story: the highest since
+when, the sixth month running, the fourth month above a round number,
+flat over two years, how far the year so far is from the record year.
+Added 2026-12-16. One finding per line per month, for every GACC
+partner (exports, imports, balance) in dollars and yuan, EU-27 trade
+with China in euros, and UK trade with China in sterling. The five
+lines at the top of each tab, the GACC cards, the "unusual this month"
+list and the release preview are all read from these findings and cite
+them. Nothing on those blocks is computed at render time.
+
+**How to read one.**
+
+- **The window is part of the claim.** "The highest in data held since
+  January 2019" is not an all-time record. GACC's EU series starts in
+  March 2020: its EU figures exclude the UK from February 2020, and
+  January and February 2020 were published as one combined figure. A
+  window shorter than three years is never worded as a record.
+- **The currency is the one the source published.** GACC facts are in
+  dollars and in yuan, UK facts in sterling. No record is claimed in
+  euros, because a record in euros can come from the exchange rate
+  alone. Where the dollar and yuan series disagree about a claim, the
+  drawer says which claims hold in one currency only.
+- **A rate says whether it is printed or computed.** GACC's printed
+  rate is shown where GACC prints one. A comparison of rates ("the
+  fastest since") uses one basis for every month in it.
+- **A combined January-February figure is never split.** It is compared
+  as a two-month total. Where that cannot settle a month-by-month
+  comparison the finding says so.
+- **"By a narrow margin"** means the new high or low beats the previous
+  one by under 0.5% (1.5% for EU-27 lines), and both figures are
+  printed. A revision could reverse it.
+- **"At least the sixth in a row"** means the run crosses a month that
+  is not held, and the month is named.
+- **Thresholds are not forecasts.** "A figure above X next month would
+  be a record" is arithmetic on stored figures. It says nothing about
+  what is likely.
+
+**Footing.** Each finding says what its months are
+(`detail.vintage`): GACC first releases; Eurostat's current series as
+published on a named date; or months as first stored (UK). An EU-27
+finding whose month Eurostat's current series does not reach yet
+carries the month's figure and nothing else: its rate, records and
+running total are computed and stored, marked as withheld, and shown
+on no page. See §7.
+
+**Natural key**: `(line key, anchor YYYY-MM)`, for example
+`('gacc:agg:eu_bloc:export', '2026-11')`. The value signature includes
+a digest of every figure the finding rests on, so a revision to an
+earlier month produces a new version. Method version
+`comparative_facts_v1`.
+
+The thresholds, and the evidence for each, are in
+[`dev_notes/2026-12-16-comparative-facts-and-published-figures.md`](../dev_notes/2026-12-16-comparative-facts-and-published-figures.md)
+under "Calibration". The rules for what goes at the top of a page are
+printed on the portal's Method tab, generated from the constants that
+apply them.
+
 ## 2. The three comparison scopes
 
 Each hs-group analyser supports `--comparison-scope`:
@@ -635,6 +726,12 @@ specific finding.
 | `transshipment_hub` | mirror_gap | Partner is in `transshipment_hubs` table (NL, BE, HK, SG, AE, MX) |
 | `aggregate_composition` | mirror_gap | Comparison is aggregate-to-aggregate (e.g. EU bloc); member definitions may differ across sources |
 | `cross_source_sum` | hs_group_yoy_combined* | Combined-scope finding sums Eurostat (EUR-native) + HMRC (GBP→EUR via period FX) |
+| `first_print` | comparative_facts (GACC lines) | Compared on GACC's first-release figures; its later revisions are not applied |
+| `first_stored` | comparative_facts (UK lines; EU-27 lines when withheld) | Compared on months as first stored; the source has revised since |
+| `eurostat_current_series` | comparative_facts (EU-27 lines) | Computed on Eurostat's current series as published on the date named; the latest month is a first figure set against revised ones |
+| `comparisons_withheld` | comparative_facts (EU-27 lines) | Only the month's own figure is given; the earlier months are not on the same footing |
+| `gacc_eu_series_starts_2020_03` | comparative_facts (GACC EU lines) | GACC's EU figures include the UK until January 2020, so the series starts in March 2020 |
+| `uk_single_month_lumpy` | comparative_facts (UK lines) | A single UK month can be moved by one shipment of gold, aircraft or machinery |
 
 ### CIF/FOB baselines: per-country detail
 
@@ -771,6 +868,41 @@ HS-pattern LIKE filters in the analysers exclude `'000TOTAL'`
 naturally. Tests in `tests/test_eurostat_scale_reconciliation.py`
 guard against regression.
 
+### Revised figures and first figures (measured 2026-12-16)
+
+See [`dev_notes/2026-12-16-comparative-facts-and-published-figures.md`](../dev_notes/2026-12-16-comparative-facts-and-published-figures.md),
+"Eurostat's revisions", for the month-by-month tables and sources.
+
+Two separate problems, both about EU-27 imports from China.
+
+1. **Stored months go stale.** A year-on-year rate from two stored
+   months compared a fresh month with one Eurostat had since raised.
+   For October 2026 the stored months gave imports up 19.2%;
+   Eurostat's release of 16 December 2026 printed 14.8%. The headline
+   lines no longer use stored months for comparisons. The 12-month
+   cards, product groups and tables still do: the page published on
+   16 December 2026 gives 12-month imports from China as €608.96bn
+   where Eurostat's current series gives €627.6bn. Whether product
+   groups have drifted in the same way has not been measured.
+2. **A first figure is set against revised ones.** Computing on
+   Eurostat's current series reproduces Eurostat's release, and
+   inherits what the release does. Eurostat's release of 13 February
+   2026 gave December 2025 imports from China as €45.2bn, up 10.2%;
+   its series as published on 16 December 2026 gives €47.4bn, up
+   13.8%. For each month from January to July 2026, a first figure
+   set against the revised year-earlier month gives a rate 3 to 6
+   points below the rate the revised series gives (1.6 points below
+   for August 2026 and 0.7 for September 2026, months Eurostat had
+   revised less by 16 December 2026). The Full briefing says this under its five lines,
+   with the measured size of the revisions to the twelve months
+   before. It does not predict the revision to the latest month.
+
+The same is true in principle of GACC and HMRC first figures. For
+GACC the printed and computed rates differed by a tenth of a point in
+the one month checked (China's exports in dollars for November 2026:
+30.2% printed, 30.1% computed from the stored first releases). For
+HMRC it has not been measured.
+
 ## 8. Transparency annotations in the findings document and spreadsheet
 
 The Phase 6.3 sensitivity sweep and Phase 6.6 backtest produced
@@ -825,6 +957,10 @@ the reference definition the renderer implements.
 - A mirror_gap_zscore finding with |z| ≥ 2.5.
 - An LLM-scaffolded lead's anomaly summary (it's been numerically
   verified).
+- A level or rate GACC printed, in the currency it printed it, from a
+  card or line that labels it as printed.
+- A "highest since" or "Nth month running" from a comparative-facts
+  line, **with its window and currency** as the line gives them.
 
 ### Quote with hedging
 - Any group with a 🟡 (noisy) predictability badge — quote the
@@ -841,6 +977,17 @@ the reference definition the renderer implements.
   rely on the trajectory shape rather than the headline percentage.
 - A `_combined` (EU-27 + UK) figure — it sums two methodologically
   distinct sources.
+- An EU-27 rate for the latest month. It is Eurostat's first figure
+  set against revised months. For imports from China, the rate for
+  December 2025 stands 3.6 points higher in Eurostat's series of 16
+  December 2026 than in its release, and rates built the same way
+  for January to July 2026 stand 3 to 6 points higher (§7). Say
+  "according to Eurostat's first estimate".
+- A record "by a narrow margin". Give both figures.
+- A high, low or broken run on a UK line. Check the commodity detail
+  first: one shipment can move a UK month.
+- A euro figure on the GACC page. It is our conversion of GACC's
+  figure, and the page states the conversion path.
 
 ### Don't quote without further investigation
 - Any group with a 🔴 (volatile) predictability badge —
@@ -853,6 +1000,12 @@ the reference definition the renderer implements.
   corroboration steps.
 - An absolute EU-27 total without filtering `'000TOTAL'` from the
   source query — see §7.
+- "A record" without its window. The data held starts in January
+  2019 (March 2020 for GACC's EU series).
+- A threshold from the release preview as an expectation. It is the
+  level at which something would become true, not a forecast.
+- A year-on-year rate you computed yourself from two stored Eurostat
+  months of different ages — see §7.
 
 When in doubt, click through the trace token (`finding/12345`) to
 the underlying detail. Every claim has a citation chain back to the

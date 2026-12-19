@@ -494,6 +494,19 @@ def test_mirror_gap_skips_unrecognised_unit(empty_op_tables, test_db_url):
     with psycopg2.connect(test_db_url) as conn:
         gacc_obs_id, _ = _seed_one_pair(conn, period)
         with conn.cursor() as cur:
+            # Restore the constraint exactly as the schema defines it, read
+            # back from the catalogue rather than retyped here: a hardcoded
+            # copy silently reverted the test DB to an older rule for every
+            # test that ran afterwards (it predated the section-1 pair added
+            # on 2026-12-16).
+            cur.execute(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conname = 'releases_gacc_unit_consistent'"
+            )
+            constraint_def = cur.fetchone()[0]
+            if not constraint_def.rstrip().upper().endswith("NOT VALID"):
+                # NOT VALID so the pre-existing bad row is allowed
+                constraint_def += " NOT VALID"
             cur.execute(
                 "ALTER TABLE releases DROP CONSTRAINT "
                 "releases_gacc_unit_consistent"
@@ -505,12 +518,7 @@ def test_mirror_gap_skips_unrecognised_unit(empty_op_tables, test_db_url):
             )
             cur.execute(
                 "ALTER TABLE releases ADD CONSTRAINT "
-                "releases_gacc_unit_consistent CHECK ("
-                "        source <> 'gacc'"
-                "     OR unit IS NULL"
-                "     OR (currency = 'CNY' AND unit = 'CNY 100 Million')"
-                "     OR (currency = 'USD' AND unit = 'USD1 Million')"
-                ") NOT VALID"   # NOT VALID so the pre-existing bad row is allowed
+                f"releases_gacc_unit_consistent {constraint_def}"
             )
             conn.commit()
 

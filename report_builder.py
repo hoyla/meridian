@@ -60,7 +60,9 @@ from anomalies import (
 import classifications
 import db
 import eurostat
+import comparative_facts
 import labels
+import release_brief
 import release_calendar
 from report_model import (
     ChartData,
@@ -1404,7 +1406,11 @@ def _reference_section(cur) -> Section:
               "every line ends in its finding/N citation token — drillable "
               "back to the underlying source rows.",
         about=_ABOUT["methodology"],
-        metrics={"caveats": caveats, "guides": _METHOD_GUIDES},
+        # The page-furniture rules (comparative facts, what goes at the top,
+        # the release preview) are generated from the constants that apply
+        # them, so this tab states the rules the pages actually used.
+        metrics={"caveats": caveats,
+                 "guides": list(_METHOD_GUIDES) + release_brief.method_guides()},
     )
 
 
@@ -1416,6 +1422,7 @@ _FINDING_FAMILIES = [
     ("trade_balance", "Trade-balance (deficit) series"),
     ("gacc_bilateral", "GACC bilateral (per-country)"),
     ("gacc_aggregate", "GACC bloc aggregates"),
+    ("comparative_facts", "Comparative facts (records, runs, running totals)"),
 ]
 
 
@@ -2022,6 +2029,128 @@ def _gacc_strip_cards(rows: list[_GaccRow], period: date) -> list[Indicator]:
     return cards
 
 
+# Published figure first (review of 15 December 2026, item 2). Each strip
+# slot's comparative_facts line: the card leads with the figure GACC
+# published (dollars; yuan while the dollar tables are not in yet) and the
+# growth rate on that basis, then gives our euro conversion, labelled.
+_GACC_STRIP_FACT_KEYS = {
+    "gacc_strip_eu": "gacc:agg:eu_bloc:export",
+    "gacc_strip_us": "gacc:iso:US:export",
+    "gacc_strip_asean": "gacc:agg:asean:export",
+    "gacc_strip_world": "gacc:agg:world:export",
+}
+
+
+def _gacc_strip_cards_published(rows: list[_GaccRow], facts: dict,
+                                period: date) -> list[Indicator]:
+    """The context strip with GACC's published figure as each card's face.
+
+    Two growth rates can share a card (the published currency's, then the
+    euro conversion's), so each carries its own label: `delta.label` for the
+    first, the words "in euros, our conversion" for the second. A slot whose
+    line has no facts yet keeps its euro-basis card and says so, so a gap in
+    the facts never removes a card."""
+    legacy = {c.key: c for c in _gacc_strip_cards(rows, period)}
+    cards: list[Indicator] = []
+    for key, kicker, display in _GACC_STRIP_SLOTS:
+        f = facts.get(_GACC_STRIP_FACT_KEYS[key])
+        r = _strip_pick(rows, key)
+        if f is None or f.value is None:
+            card = legacy.get(key)
+            if card is not None:
+                card.note = ("Euro basis, our conversion (no published-currency "
+                             "facts for this line yet) · " + (card.note or ""))
+                cards.append(card)
+            continue
+        face = release_brief.gacc_card_face(f)
+        ccy_words = face["currency_words"]
+        delta = None
+        if face["pct"] is not None:
+            how = ("GACC’s printed rate" if face["rate_basis"] == "printed"
+                   else "computed from GACC’s table")
+            delta = {
+                "value": face["pct"],
+                "direction": "up" if face["pct"] >= 0 else "down",
+                "formatted": face["pct_display"],
+                "label": f"on a year earlier, in {ccy_words} · {how}",
+            }
+        bits = [f"{_fmt_month_abbr(period)}, in {ccy_words} as GACC published"]
+        if face["pct"] is None:
+            bits.append("no like-for-like month a year earlier")
+        if r is not None and r.sm_eur is not None:
+            eur = f"in euros, our conversion: {comparative_facts.fmt_money(r.sm_eur, 'EUR')}"
+            if r.sm_yoy is not None:
+                eur += f", {_fmt_signed_pct(r.sm_yoy)}"
+            bits.append(eur)
+        if face["cumulative_pct"] is not None:
+            cum = (f"{face['cumulative_span']} {_fmt_signed_pct(face['cumulative_pct'])} "
+                   f"in {ccy_words}")
+            if face["cumulative_printed"]:
+                cum += " (GACC’s printed rate)"
+            bits.append(cum)
+        if r is not None and r.rolling_yoy is not None:
+            bits.append(f"12 months {_fmt_signed_pct(r.rolling_yoy)} in euros")
+        fids = [f.fid] + ([r.fid] if r is not None else [])
+        cards.append(Indicator(
+            key=key, kicker=kicker,
+            label=f"China’s exports to {display}",
+            value=f.value, unit=f.currency.lower(),
+            formatted=face["value"],
+            delta=delta,
+            note=" · ".join(bits),
+            chart="bignumber",
+            provenance=Provenance(finding_ids=fids, source="gacc", as_of=period),
+        ))
+    return cards
+
+
+def _gacc_standout_published(ranked: dict, facts: dict, rows: list[_GaccRow],
+                             period: date) -> HeadlineItem | None:
+    """The first row of the unusual-this-month list as the page's standout
+    item, or None when no line qualified (the page then states that null
+    result rather than promoting the largest percentage).
+
+    `metrics.pct` is on the published basis, as shown on the page.
+    `metrics.pct_eur` is the same line's euro-basis rate from the existing
+    GACC finding, kept so the machine-drafted leads (still fed euro-basis
+    facts) never mix two bases."""
+    urows = ((ranked or {}).get("unusual") or {}).get("rows") or []
+    if not urows:
+        return None
+    u = urows[0]
+    f = facts.get(u["key"])
+    if f is None:
+        return None
+    labels_ = set(f.entity.get("labels") or []) | {f.entity.get("raw_label")}
+    legacy = next((r for r in rows if r.flow == f.flow and r.label in labels_), None)
+    pct = u.get("rate_value")
+    if f.flow == "balance":
+        sentence = release_brief.balance_sentence(f, lead=False)
+    else:
+        sentence = release_brief.flow_sentence(f, lead=False)
+    text = u["text"]
+    prose = f"{sentence} {text[:1].upper() + text[1:]}. `finding/{f.fid}`"
+    return HeadlineItem(
+        subject={"scope": "china", "flow": f.flow,
+                 "group_name": f.entity.get("raw_label") or f.name},
+        metrics={
+            "direction": ("rose" if (pct or 0) > 0 else "fell") if pct is not None else "moved",
+            "pct": abs(pct) if pct is not None else None,
+            "value": f.value, "currency": f.currency,
+            "rule": "rarity", "rarity_months": u.get("rarity_months"),
+            "pct_eur": legacy.sm_yoy if legacy is not None else None,
+            "value_eur": legacy.sm_eur if legacy is not None else None,
+            "eur_finding_id": legacy.fid if legacy is not None else None,
+        },
+        stability={"badge": None, "hedge_phrase": None},
+        prose=prose,
+        provenance=Provenance(
+            finding_ids=[f.fid] + ([legacy.fid] if legacy is not None else []),
+            source="gacc", as_of=period),
+        facets=Facets(partner=[f.entity.get("raw_label") or f.name]),
+    )
+
+
 def _gacc_currency_basis(cur, rows: list[_GaccRow],
                          period: date) -> dict | None:
     """The same month's China-to-world export YoY on all three bases.
@@ -2089,9 +2218,13 @@ def _gacc_standout(rows: list[_GaccRow], period: date) -> HeadlineItem | None:
     wire headline, not our differentiation) and small bilateral partners are
     size-floored so a tiny denominator can't take the standout slot."""
     SIZE_FLOOR_EUR = 10e9  # 12-month value; keeps micro-partners out
+    # Hong Kong and Macao are entrepot rows (By country marks them as
+    # routing, not demand), so they cannot be the standout: the review of
+    # 15 December 2026 found this rule had chosen Hong Kong for November.
     cands = [
         r for r in rows
         if r.kind != "world"
+        and r.iso2 not in comparative_facts.ENTREPOT_ISO2
         and (r.family == "aggregate"
              or (r.rolling_eur is not None and r.rolling_eur >= SIZE_FLOOR_EUR))
     ]
@@ -2747,18 +2880,27 @@ _GACC_COMMODITIES_ABOUT_MD = (
 )
 
 
-def _gacc_identity(cur, period: date, rows: list[_GaccRow]) -> dict:
+def _gacc_identity(cur, period: date, rows: list[_GaccRow],
+                   prefer_currency: str = "CNY") -> dict:
     """The identity header: when China published, when Europe's harmonised
     figures for the same month are due (release_calendar), and links to
     both language versions of the release. The page's epistemic framing
     lives in ONE place — the "About this page" disclosure (`understanding`)
     — not here: two about-boxes with overlapping content read as
-    functionally different when they weren't (Luke, 2026-07-05)."""
+    functionally different when they weren't (Luke, 2026-07-05).
+
+    One GACC month is several release rows (a page per table and currency).
+    The row linked is chosen by a total order, so a rebuild always links the
+    same page: the currency the cards lead with, then the headline table
+    (section 1), then the partner table (section 4), then the earliest
+    seen."""
     cur.execute(
         """SELECT source_url, publication_date, first_seen_at
              FROM releases WHERE source = 'gacc' AND period = %s
-         ORDER BY (currency = 'CNY') DESC, first_seen_at ASC LIMIT 1""",
-        (period,),
+         ORDER BY (currency = %s) DESC, (section_number = 1) DESC,
+                  (section_number = 4) DESC, first_seen_at ASC, id ASC
+            LIMIT 1""",
+        (period, prefer_currency),
     )
     row = cur.fetchone()
     url = row[0] if row else None
@@ -2801,14 +2943,27 @@ _GACC_PAGE_ABOUT_BY_COUNTRY = (
 # consolidated 2026-07-05: it previously split across a caveat list here
 # and an "Understanding these figures" section at the bottom — with three
 # of five blocks duplicated between them and no functional difference.
-_GACC_ABOUT_PAGE_MD = (
+# The mirror sentence was corrected on 16 December 2026. It used to say GACC
+# levels "typically read ~20% above the EU's mirror figures", which is the
+# wrong direction for the exports this page leads with: for September 2026
+# the briefing's own mirror section had Eurostat's import figure at €58.78bn
+# against GACC's export figure of €52.83bn.
+_GACC_ABOUT_EARLY_READ_MD = (
     "**An early read, not the confirmed record.** China’s own customs "
-    "figures (GACC), published ~5 weeks before Eurostat covers the same "
-    "month. Levels typically read ~20% above the EU’s mirror figures "
-    "(valuation, routing and scope differences — see Methodology); "
-    "year-on-year changes travel across the mirror far better than levels "
-    "do. Quote changes; attribute levels to “China’s customs "
+    "figures (GACC), published about five weeks before Eurostat covers the "
+    "same month. Levels do not match the EU’s mirror figures. In mirror "
+    "statistics the importer’s figure normally runs above the exporter’s: "
+    "imports are valued with freight and insurance, and are counted by "
+    "origin however the goods were routed. So Eurostat’s figure for EU "
+    "imports from China is normally above GACC’s figure for exports to the "
+    "EU (for September 2026, €58.78bn against €52.83bn, about 11% higher). "
+    "The Full briefing’s Mirror gaps section carries the current "
+    "comparison. Year-on-year changes travel across the mirror far better "
+    "than levels do. Quote changes; attribute levels to “China’s customs "
     "administration”.\n\n"
+)
+
+_GACC_ABOUT_BODY_MD = (
     "**Reading the direction.** “China’s exports to the EU” ≈ the "
     "EU’s imports from China, measured from the Chinese side. This page "
     "speaks China-perspective throughout — GACC’s own frame and the wire "
@@ -2823,6 +2978,14 @@ _GACC_ABOUT_PAGE_MD = (
     "section) are world-level only. The two dimensions can’t be combined "
     "from this source — EU-specific product detail arrives with the "
     "European confirmation.\n\n"
+)
+
+# The Currency paragraph depends on what the cards lead with. Euro basis is
+# the page's previous form, kept until the month has comparative_facts
+# findings; published basis is the form from 16 December 2026 (review of
+# 15 December 2026, item 2), which supersedes "euros as the first figure on
+# release day".
+_GACC_ABOUT_CURRENCY_EUR_MD = (
     "**Currency.** Partner figures are converted to EUR at per-period "
     "exchange rates, so their growth rates won’t exactly match GACC’s "
     "published CNY / USD figures — which matters doubly on a page that "
@@ -2831,6 +2994,28 @@ _GACC_ABOUT_PAGE_MD = (
     "the page’s printed percentages."
 )
 
+_GACC_ABOUT_CURRENCY_PUBLISHED_MD = (
+    "**Currency.** The five lines, the cards and “What stands out” lead "
+    "with the figures GACC published: dollars, or yuan while its dollar "
+    "tables for the month are not in yet. Records, runs and ranks are "
+    "computed in that published currency and never in euros, because a "
+    "record in euros can come from the exchange rate alone. Euro figures "
+    "are our conversion of GACC’s yuan table at the European Central "
+    "Bank’s monthly average rates, and every one is labelled as such; the "
+    "“China and the world” and “By country” sections remain in euros on "
+    "that conversion. A growth rate is labelled as GACC’s printed rate "
+    "where GACC prints one and it is held (the world totals, in its "
+    "headline table) and as computed from its tables otherwise (GACC prints "
+    "no monthly rate by partner, and none for the balance). The "
+    "commodity section’s rates are computed in yuan on GACC’s own basis, "
+    "cross-checked against the page’s printed percentages."
+)
+
+_GACC_ABOUT_PAGE_MD = (_GACC_ABOUT_EARLY_READ_MD + _GACC_ABOUT_BODY_MD
+                       + _GACC_ABOUT_CURRENCY_EUR_MD)
+_GACC_ABOUT_PAGE_PUBLISHED_MD = (_GACC_ABOUT_EARLY_READ_MD + _GACC_ABOUT_BODY_MD
+                                 + _GACC_ABOUT_CURRENCY_PUBLISHED_MD)
+
 _GACC_ABOUT_JAN_FEB_MD = (
     "**January–February windows.** Some windows include GACC’s combined "
     "January–February release (Chinese New Year); affected figures carry "
@@ -2838,20 +3023,30 @@ _GACC_ABOUT_JAN_FEB_MD = (
 )
 
 
-def _gacc_about_page_md(rows: list[_GaccRow]) -> str:
+def _gacc_about_page_md(rows: list[_GaccRow], *, published: bool = False) -> str:
     """The consolidated About-this-page copy, with the Jan–Feb note
     appended only when a shown window actually includes the combined
-    release."""
+    release. `published` selects the Currency paragraph for a page whose
+    cards lead with GACC's published figures."""
+    body = _GACC_ABOUT_PAGE_PUBLISHED_MD if published else _GACC_ABOUT_PAGE_MD
     if any(r.totals.get("jan_feb_combined_years") for r in rows):
-        return _GACC_ABOUT_PAGE_MD + "\n\n" + _GACC_ABOUT_JAN_FEB_MD
-    return _GACC_ABOUT_PAGE_MD
+        return body + "\n\n" + _GACC_ABOUT_JAN_FEB_MD
+    return body
 
 
-def _gacc_llm_facts(page: GaccPage, rows: list[_GaccRow], period: date) -> dict:
+def _gacc_llm_facts(page: GaccPage, rows: list[_GaccRow], period: date,
+                    *, since_last: dict | None = None) -> dict:
     """The fact set for the page's LLM slots — display lines (the exact
     formatting the model must cite verbatim), the numeric facts for
     verify_numbers (fractions / EUR floats), and per-fact finding
-    provenance. Deterministic; the model sees nothing else."""
+    provenance. Deterministic; the model sees nothing else.
+
+    Every rate here is on the euro basis, whatever the cards lead with: the
+    strip lines read the existing GACC findings, the standout line uses the
+    line's euro-basis rate, and `since_last` (the euro-basis swings) is
+    passed in when the page's own since-last table is on the published
+    basis. One basis throughout, so the drafted leads cannot set a dollar
+    rate beside a euro rate; the page labels the box as euro-basis."""
     lines: list[str] = []
     numbers: dict[str, float] = {}
     prov: dict[str, int] = {}
@@ -2886,7 +3081,20 @@ def _gacc_llm_facts(page: GaccPage, rows: list[_GaccRow], period: date) -> dict:
             f"China’s exports to {display}, {_fmt_month_abbr(period)}: "
             + "; ".join(bits))
     st = page.standout
-    if st is not None and st.metrics.get("pct") is not None:
+    if st is not None and st.metrics.get("rule") == "rarity":
+        # Chosen by rarity on the published basis; quoted to the model on
+        # the euro basis (or not at all when the line has no euro rate).
+        pct_eur = st.metrics.get("pct_eur")
+        if pct_eur is not None and st.subject.get("flow") in ("export", "import"):
+            flow_phrase = ("exports to" if st.subject.get("flow") == "export"
+                           else "imports from")
+            lines.append(
+                f"Most unusual line this month: China’s {flow_phrase} "
+                f"{st.subject.get('group_name')} "
+                f"({'rose' if pct_eur > 0 else 'fell'} "
+                f"{abs(pct_eur) * 100:.1f}% YoY, euro basis)")
+            add("standout_pct", pct_eur, st.metrics.get("eur_finding_id"))
+    elif st is not None and st.metrics.get("pct") is not None:
         flow_phrase = ("exports to" if st.subject.get("flow") == "export"
                        else "imports from")
         direction = st.metrics.get("direction") or "moved"
@@ -2898,11 +3106,20 @@ def _gacc_llm_facts(page: GaccPage, rows: list[_GaccRow], period: date) -> dict:
             f"{abs(signed) * 100:.1f}% YoY")
         add("standout_pct", signed,
             st.provenance.finding_ids[0] if st.provenance.finding_ids else None)
-    for i, s in enumerate((page.since_last or {}).get("rows", [])[:3]):
+    swings = since_last if since_last is not None else (page.since_last or {})
+    # An entrepot row keeps its place in the tables, but a swing in routing
+    # is not offered to the model as a lead: the review of 15 December 2026
+    # found the page promoting Hong Kong. The next swings take its place.
+    entrepot = {r.label for r in rows
+                if r.iso2 in comparative_facts.ENTREPOT_ISO2}
+    world = {r.label for r in rows if r.kind == "world"}
+    fed = [s for s in swings.get("rows", []) if s["label"] not in entrepot][:3]
+    for i, s in enumerate(fed):
         flow_phrase = ("exports to" if s["flow"] == "export"
                        else "imports from")
+        partner = "the world" if s["label"] in world else s["label"]
         lines.append(
-            f"Swing since last month: China’s {flow_phrase} {s['label']} "
+            f"Swing since last month: China’s {flow_phrase} {partner} "
             f"was {s['prev_yoy'] * 100:+.1f}%, now {s['cur_yoy'] * 100:+.1f}% "
             f"({s['basis']})")
         add(f"swing{i}_prev", s["prev_yoy"], s.get("finding_id"))
@@ -2986,14 +3203,15 @@ def _gacc_commodity_llm_facts(page: GaccPage, period: date) -> dict:
 
 
 def _generate_gacc_page_slots(page: GaccPage, rows: list[_GaccRow],
-                              period: date) -> None:
+                              period: date, *,
+                              since_last: dict | None = None) -> None:
     """Populate the page's LLM slots in place (paid backend calls — the
     caller opts in per the cost discipline; three calls per new GACC month
     since the commodity take joined: synthesis + questions + commodity).
     Best-effort: any backend or generation failure leaves the deterministic
     page standing alone, same posture as every other LLM surface."""
     import llm_gacc_page
-    facts = _gacc_llm_facts(page, rows, period)
+    facts = _gacc_llm_facts(page, rows, period, since_last=since_last)
     if not facts["lines"]:
         return
     try:
@@ -3039,6 +3257,9 @@ def _build_gacc_page(cur, generate_takes: bool = False) -> GaccPage | None:
     rows = _gacc_rows_at(cur, period)
     if not rows:
         return None
+    # The euro-basis swings: the page's since-last table in its previous
+    # form, and in either form the swings the machine-drafted leads are fed.
+    eur_since_last = _gacc_since_last(cur, rows, period)
     page = GaccPage(
         data_period=period,
         tab_label=f"GACC-only ({_fmt_month_abbr(period)})",
@@ -3047,15 +3268,90 @@ def _build_gacc_page(cur, generate_takes: bool = False) -> GaccPage | None:
         standout=_gacc_standout(rows, period),
         by_country=_gacc_by_country_section(rows, period),
         world=_gacc_world_section(rows, period),
-        since_last=_gacc_since_last(cur, rows, period),
+        since_last=eur_since_last,
         commodities=_gacc_commodities_section(cur, period),
         commodity_strip=_gacc_commodity_strip(cur, period),
         understanding=_gacc_about_page_md(rows),
         currency_basis=_gacc_currency_basis(cur, rows, period),
     )
+    # Published figure first (review of 15 December 2026, items 2 to 5):
+    # applies once the month's world export line has comparative_facts
+    # findings. Until then the page above stands as built.
+    facts = release_brief.facts_at(cur, period, family="gacc")
+    if release_brief.gacc_available(facts):
+        _gacc_apply_published(page, cur, rows, facts, period)
     if generate_takes:
-        _generate_gacc_page_slots(page, rows, period)
+        _generate_gacc_page_slots(page, rows, period, since_last=eur_since_last)
     return page
+
+
+def _gacc_apply_published(page: GaccPage, cur, rows: list[_GaccRow],
+                          facts: dict, period: date) -> None:
+    """Re-face the GACC page on the stored comparative facts, in place: the
+    five lines, dollar-first cards, the conversion-path note, fixed places
+    with a rarity-ranked list and a drivers split, the published-basis
+    since-last table and the release preview. Everything a block states is
+    read from a finding and carries its id."""
+    world = facts["gacc:agg:world:export"]
+    world_row = _strip_pick(rows, "gacc_strip_world")
+    eu_row = _strip_pick(rows, "gacc_strip_eu")
+    eur_rates = {}
+    if eu_row is not None and eu_row.sm_yoy is not None:
+        eur_rates["gacc:agg:eu_bloc:export"] = eu_row.sm_yoy
+    drivers = release_brief.gacc_drivers(facts, "export")
+    page.identity = _gacc_identity(cur, period, rows,
+                                   prefer_currency=world.currency or "CNY")
+    page.strip = _gacc_strip_cards_published(rows, facts, period)
+    page.currency_basis = release_brief.gacc_conversion_note(
+        world, eur_pct=world_row.sm_yoy if world_row is not None else None)
+    page.brief = release_brief.gacc_brief(
+        facts, period=period, eur_rates=eur_rates, drivers=drivers)
+    fixed = release_brief.gacc_fixed(facts)
+    unusual = release_brief.gacc_unusual(facts)
+    # The note on GACC's combined January-February figures is stated once a
+    # page: here only when the five lines' caution does not already carry it.
+    combined_note = release_brief.combined_months_note(
+        [n for row in fixed for n in row["notes"]]
+        + unusual["rows"] + unusual["rest"])
+    if combined_note and combined_note in ((page.brief or {}).get("caution") or ""):
+        combined_note = ""
+    page.ranked = {
+        "fixed": fixed,
+        "unusual": unusual,
+        "drivers": drivers,
+        "drivers_import": release_brief.gacc_drivers(facts, "import"),
+        "combined_note": combined_note,
+    }
+    page.preview = release_brief.gacc_preview(facts)
+    since = release_brief.gacc_since_last(facts)
+    if since and since.get("prev_period") and since.get("rows"):
+        page.since_last = since
+    page.standout = _gacc_standout_published(page.ranked, facts, rows, period)
+    page.understanding = _gacc_about_page_md(rows, published=True)
+
+
+def _europe_brief_and_preview(cur, data_period: date) -> tuple[dict | None, dict | None]:
+    """The Full briefing's five lines and release preview (review of
+    15 December 2026, items 3 and 5), from the stored comparative facts for
+    China alone. (None, None) until the EU-27 lines have facts for the month,
+    and the tab then keeps its previous form.
+
+    EU and UK facts are read at the briefing's own month: the tab is
+    single-period (ruling of 15 July 2026). Where HMRC's latest month is a
+    different one, its facts are used only to say when HMRC's next figures
+    are due and for the preview's UK block, which names its own month."""
+    eu = release_brief.facts_at(cur, data_period, family="eurostat")
+    if not release_brief.europe_available(eu):
+        return None, None
+    uk = release_brief.facts_at(cur, data_period, family="hmrc")
+    uk_latest = None
+    latest = release_brief.latest_anchor(cur, release_brief._uk_key("import"))
+    if latest is not None and latest != data_period:
+        uk_latest = release_brief.facts_at(cur, latest, family="hmrc")
+    groups = release_brief.europe_group_drivers(cur)
+    brief = release_brief.europe_brief(eu, uk, groups=groups, uk_latest=uk_latest)
+    preview = release_brief.europe_preview(eu, uk_latest or uk)
+    return brief, preview
 
 
 _GLOSSARY_PATH = pathlib.Path(__file__).resolve().parent / "docs" / "glossary.md"
@@ -3330,10 +3626,17 @@ def build_report(
         # model). None (tab omitted) until GACC findings exist.
         gacc_page = _build_gacc_page(cur, generate_takes=generate_gacc_takes)
 
+        # The month in five lines and the release preview, on the Eurostat
+        # and HMRC variants (the GACC variant's lines are on the GACC page).
+        brief = preview = None
+        if source_trigger in ("eurostat", "hmrc") and data_period is not None:
+            brief, preview = _europe_brief_and_preview(cur, data_period)
+
         # Per-source data vintage for the Briefing tab's identity strip (the
         # masthead no longer claims a single "Data to X" — see render).
         cur.execute(
-            "SELECT source, MAX(period) FROM releases GROUP BY source")
+            "SELECT source, MAX(period) FROM releases WHERE "
+            + db.month_arrival_predicate() + " GROUP BY source")
         _latest_by_source = dict(cur.fetchall())
         source_vintages = {
             "eurostat": _latest_by_source.get("eurostat"),
@@ -3365,6 +3668,13 @@ def build_report(
                                        "export_aggregates", "import_aggregates")
                            for row in cm.get(key, [])
                            if row.get("finding_id")}
+            # Every finding the computed blocks cite gets a drawer: a
+            # finding/N token with nothing behind it is a dead end.
+            if gacc_page.brief is not None:
+                _gated |= release_brief.cited_ids(
+                    gacc_page.brief, gacc_page.ranked, gacc_page.preview,
+                    gacc_page.since_last)
+        _gated |= release_brief.cited_ids(brief, preview)
         prov_payloads = provenance_payload.build_payloads_for(cur, _gated)
 
     month = _fmt_month(data_period)
@@ -3399,6 +3709,8 @@ def build_report(
         provenance_payloads=prov_payloads,
         gacc_page=gacc_page,
         source_vintages=source_vintages,
+        brief=brief,
+        preview=preview,
     )
     # Across-release 'general' take — "One other thing worth a look". It selects
     # from a shortlist of NON-headline findings, so it needs the finished report

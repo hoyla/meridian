@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import psycopg2
+import psycopg2.errors
 import psycopg2.extras
 
 from api_client import FetchResult
@@ -156,6 +157,53 @@ def gacc_release_exists(section_number: int, period: "date", currency: str) -> b
             (section_number, period, currency),
         )
         return cur.fetchone() is not None
+
+
+def month_arrival_predicate(alias: str = "") -> str:
+    """SQL predicate on `releases`: rows that count towards "this source's
+    month has arrived". `alias` is the table alias, without the dot.
+
+    Several parts of the system take the newest month in `releases` as the
+    sign that a month has arrived: the release-day poller's cadence and its
+    overdue alert, the GACC page's trigger, the reporter email, the
+    source-status table. For GACC that meant "a by-country or commodity
+    table for the month is held", because those were the only tables with a
+    parser. Since 2026-12-16 the headline totals table (section 1) is parsed
+    too, and it must not count: the GACC page is built from the by-country
+    table. If a headline page stored a few minutes before the by-country
+    table moved the newest month on, the poller would stop polling for the
+    month, the reporter email would go out with the headline links alone,
+    and the by-country table would be logged against the month after.
+
+    So a GACC month arrives exactly when it did before the headline table
+    was parsed. Headline pages are still new releases: a walk that stores
+    one reports new data, and the GACC track's quiet refresh rebuilds the
+    page with it (briefing_pack.latest_gacc_release_seen_at reads every
+    section). See dev_notes/2026-12-16-comparative-facts-and-published-
+    figures.md, "When a GACC month has arrived"."""
+    a = f"{alias}." if alias else ""
+    return f"({a}source <> 'gacc' OR {a}section_number IS DISTINCT FROM 1)"
+
+
+def gacc_headline_only_month() -> "date | None":
+    """The newest GACC month for which only the headline totals table
+    (section 1) is held, when it is newer than every month that has arrived
+    (see `month_arrival_predicate`); else None. Used to say so in the run
+    log: the month is not treated as arrived, and a reader of the log
+    should know why new releases did not produce a new page."""
+    with transaction() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT MAX(period) FILTER (WHERE section_number = 1),
+                   MAX(period) FILTER (WHERE section_number IS DISTINCT FROM 1)
+              FROM releases
+             WHERE source = 'gacc'
+            """
+        )
+        headline, other = cur.fetchone()
+    if headline is not None and (other is None or headline > other):
+        return headline
+    return None
 
 
 def save_snapshot(run_id: int, response: FetchResult) -> int:
@@ -440,6 +488,39 @@ _GACC_CURRENCY_UNIT_PAIRS = {
     "USD": "USD1 Million",
 }
 
+# Section 1 (headline totals) prints dollars in "USD 100 Million", not the
+# "USD1 Million" of every other ingested table. Keep in step with
+# parse._SECTION1_CANONICAL_UNIT and the releases_gacc_unit_consistent CHECK
+# (schema.sql; migrations/2026-12-16-gacc-section1-unit-pair.sql).
+_GACC_SECTION1_CURRENCY_UNIT_PAIRS = {
+    "CNY": "CNY 100 Million",
+    "USD": "USD 100 Million",
+}
+
+
+GACC_SECTION1_UNIT_MIGRATION = "migrations/2026-12-16-gacc-section1-unit-pair.sql"
+
+
+class GaccSection1UnitNotMigrated(RuntimeError):
+    """This database's unit constraint predates GACC's headline table: it
+    refuses section 1's dollar unit until GACC_SECTION1_UNIT_MIGRATION is
+    applied. Nothing is stored, and the page is retried."""
+
+
+def gacc_section1_usd_unit_accepted() -> bool:
+    """Whether this database's `releases_gacc_unit_consistent` CHECK accepts
+    section 1's dollar unit, which is to say whether
+    GACC_SECTION1_UNIT_MIGRATION has been applied. A read, so it is safe on
+    a read-only connection. A database with no such constraint accepts every
+    pair."""
+    with transaction() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conname = 'releases_gacc_unit_consistent'"
+        )
+        row = cur.fetchone()
+    return row is None or _GACC_SECTION1_CURRENCY_UNIT_PAIRS["USD"] in row[0]
+
 
 def _assert_currency_unit_consistent(meta: "ReleaseMetadata") -> None:
     """Refuse to persist a GACC release whose (currency, unit) pair is mismatched.
@@ -449,19 +530,29 @@ def _assert_currency_unit_consistent(meta: "ReleaseMetadata") -> None:
     aggregate analysers then applied the USD scale to CNY-denominated
     observations and inflated every bilateral 12mo headline by ~0.6-0.7%.
 
+    The expected unit depends on the section: section 1 has its own dollar
+    scale (see `_GACC_SECTION1_CURRENCY_UNIT_PAIRS`). A section-1 release
+    stored with the by-country scale, or the reverse, would be out by a
+    factor of 100 once `parse_unit_scale` is applied, so each section accepts
+    only its own pair.
+
     `unit` may be NULL for the early-2018 historical releases whose pages
     omit the annotation entirely — only enforce the pair when both fields
-    are populated. Extend `_GACC_CURRENCY_UNIT_PAIRS` if GACC ever
-    introduces a new (currency, unit) combination.
+    are populated. Extend the pair tables if GACC ever introduces a new
+    (currency, unit) combination.
     """
     if meta.unit is None or meta.currency is None:
         return
-    expected = _GACC_CURRENCY_UNIT_PAIRS.get(meta.currency)
+    pairs = (
+        _GACC_SECTION1_CURRENCY_UNIT_PAIRS if meta.section_number == 1
+        else _GACC_CURRENCY_UNIT_PAIRS
+    )
+    expected = pairs.get(meta.currency)
     if expected is None:
         raise ValueError(
             f"GACC release {meta.source_url}: unrecognised currency "
             f"{meta.currency!r} (expected one of "
-            f"{sorted(_GACC_CURRENCY_UNIT_PAIRS)}). Refusing to persist."
+            f"{sorted(pairs)}). Refusing to persist."
         )
     if meta.unit != expected:
         raise ValueError(
@@ -476,33 +567,51 @@ def _assert_currency_unit_consistent(meta: "ReleaseMetadata") -> None:
 def find_or_create_gacc_release(meta: "ReleaseMetadata", release_kind: str) -> int:
     """Resolve the GACC natural key (section_number, currency, period, release_kind) to
     a release id, creating the row if needed and refreshing display fields that may
-    have changed since we last saw the page (e.g. revised excel_url)."""
+    have changed since we last saw the page (e.g. revised excel_url).
+
+    On a database whose unit constraint predates the headline table, a
+    section-1 dollar page is refused by the CHECK. That is raised as
+    GaccSection1UnitNotMigrated, so the failed run's message (which the
+    held-back-release alert repeats) names the migration instead of quoting
+    a constraint."""
     _assert_currency_unit_consistent(meta)
-    with transaction() as conn, conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO releases (
-                source, section_number, currency, period, release_kind,
-                description, title, source_url, publication_date, unit, excel_url
-            ) VALUES ('gacc', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (section_number, currency, period, release_kind) WHERE source = 'gacc'
-            DO UPDATE SET
-                last_seen_at     = now(),
-                source_url       = EXCLUDED.source_url,
-                publication_date = COALESCE(EXCLUDED.publication_date, releases.publication_date),
-                title            = COALESCE(EXCLUDED.title,            releases.title),
-                description      = COALESCE(EXCLUDED.description,      releases.description),
-                unit             = COALESCE(EXCLUDED.unit,             releases.unit),
-                excel_url        = COALESCE(EXCLUDED.excel_url,        releases.excel_url)
-            RETURNING id
-            """,
-            (
-                meta.section_number, meta.currency, meta.period, release_kind,
-                meta.description, meta.title, meta.source_url,
-                meta.publication_date, meta.unit, meta.excel_url,
-            ),
-        )
-        return cur.fetchone()[0]
+    try:
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO releases (
+                    source, section_number, currency, period, release_kind,
+                    description, title, source_url, publication_date, unit, excel_url
+                ) VALUES ('gacc', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (section_number, currency, period, release_kind) WHERE source = 'gacc'
+                DO UPDATE SET
+                    last_seen_at     = now(),
+                    source_url       = EXCLUDED.source_url,
+                    publication_date = COALESCE(EXCLUDED.publication_date, releases.publication_date),
+                    title            = COALESCE(EXCLUDED.title,            releases.title),
+                    description      = COALESCE(EXCLUDED.description,      releases.description),
+                    unit             = COALESCE(EXCLUDED.unit,             releases.unit),
+                    excel_url        = COALESCE(EXCLUDED.excel_url,        releases.excel_url)
+                RETURNING id
+                """,
+                (
+                    meta.section_number, meta.currency, meta.period, release_kind,
+                    meta.description, meta.title, meta.source_url,
+                    meta.publication_date, meta.unit, meta.excel_url,
+                ),
+            )
+            return cur.fetchone()[0]
+    except psycopg2.errors.CheckViolation as e:
+        if (meta.section_number == 1 and meta.currency == "USD"
+                and e.diag.constraint_name == "releases_gacc_unit_consistent"):
+            raise GaccSection1UnitNotMigrated(
+                f"GACC headline totals in dollars for {meta.period:%Y-%m} not "
+                f"stored: this database's unit constraint predates the headline "
+                f"table and refuses its unit ({meta.unit!r}). Apply "
+                f"{GACC_SECTION1_UNIT_MIGRATION}; the page is retried at the "
+                f"next walk. Nothing was stored. ({meta.source_url})"
+            ) from e
+        raise
 
 
 _OBS_INSERT_COLS = (
